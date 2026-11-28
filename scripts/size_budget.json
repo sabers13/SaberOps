@@ -1,5 +1,5 @@
 {
-  "logic_lines": 184859,
-  "suppression_comments": 380,
-  "reason": "H62 (ADR-0119): advisor waits do not fence the lease; transport and lease-read hardening"
+  "logic_lines": 185197,
+  "suppression_comments": 381,
+  "reason": "H63: shared run-store lookup plus the printed-command rig tests, re-recorded after H62"
 }

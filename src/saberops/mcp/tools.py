@@ -1861,24 +1861,26 @@ def _propose_config_change(context: ServerContext, arguments: Mapping[str, Any])
 
 
 def _run_database(context: ServerContext, run_id: str) -> Any:
-    """Return the database that owns ``run_id``.
+    """Return the database that actually holds ``run_id``.
 
     Jobs and capacity live in the owner database, while run state may live in
-    the owning project's store.  Resolution uses the run ID's own project
-    segment (never a current selection); an unresolvable project-scoped run
-    fails closed in :func:`saberops.runtime.db_path_for_run`.
+    the owning project's store.  The server's own store wins when it holds the
+    row; otherwise the shared lookup opens the project store when the row is
+    there and otherwise the owner store that holds scheduler-dispatched and
+    resume/reject successor runs.  An unresolvable project-scoped run still
+    fails closed in :func:`saberops.runtime.run_store_path`.
     """
     from saberops.db import Database
-    from saberops.runtime import db_path_for_run
+    from saberops.runtime import run_store_path
 
     owner = context.database(read_only=False)
     assert owner is not None
+    # The server's own store is the caller's truth first: an embedded or
+    # test-scoped database may live outside the default owner path, and a run
+    # written there must stay readable through this context.
     if owner.get_run(run_id) is not None:
         return owner
-    resolved = db_path_for_run(run_id)
-    if resolved is None:
-        return owner
-    return Database(resolved, owner_db=owner)
+    return Database(run_store_path(run_id), owner_db=owner)
 
 
 def _refresh_candidate(context: ServerContext, arguments: Mapping[str, Any]) -> dict[str, Any]:

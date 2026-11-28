@@ -100,7 +100,7 @@ from saberops.run_creation import (
     effective_policy_summary,
     resolve_effective_run_config,
 )
-from saberops.runtime import db_path_for_run, project_db_path_for_repo
+from saberops.runtime import project_db_path_for_repo, run_store_path
 from saberops.service import OrchestratorService
 from saberops.storage_cleanup import (
     ArtifactClass,
@@ -3193,13 +3193,16 @@ def db_for_repo(args: argparse.Namespace, repo_path: Path | str) -> Database:
 
 
 def db_for_run(args: argparse.Namespace, run_id: str) -> Database:
-    """Open the runtime state store that owns an existing run.
+    """Open the runtime state store that actually holds an existing run.
 
-    The store is derived from the run ID's own project segment, never from a
-    current working directory or a selected project.  Only genuinely legacy
-    run IDs (no project segment) resolve to the preserved global store; a
-    project-scoped ID whose project state is missing raises
-    :class:`ProjectStateUnavailableError` rather than being retried there.
+    The store is found by looking the run up where it is stored (see
+    :func:`saberops.runtime.run_store_path`): the project store its ID names
+    when the row is there, otherwise the global owner store that holds
+    scheduler-dispatched runs and the successors resume/reject start for
+    them.  A current working directory or selected project is never consulted.
+    A project-scoped ID whose project state is missing raises
+    :class:`ProjectStateUnavailableError` rather than being retried there,
+    unless the global store really does hold that run.
     """
     explicit = _explicit_db(args)
     if explicit is not None:
@@ -3210,10 +3213,7 @@ def db_for_run(args: argparse.Namespace, run_id: str) -> Database:
         # and refuse a reviewer whose owner evidence is fresh and sufficient.
         owner_path = getattr(args, "owner_db", None)
         return Database(explicit, owner_db=Database(owner_path) if owner_path else None)
-    resolved = db_path_for_run(run_id)
-    if resolved is None:
-        return Database(get_default_db_path())
-    return Database(resolved, owner_db=Database(get_default_db_path()))
+    return Database(run_store_path(run_id), owner_db=Database(get_default_db_path()))
 
 
 def handle_run(args: argparse.Namespace) -> int:
@@ -4739,7 +4739,7 @@ def _open_read_only_report_db(args: argparse.Namespace) -> Database | None:
     read-only on every iteration.
     """
     explicit = _explicit_db(args)
-    path = Path(explicit) if explicit else (db_path_for_run(args.run_id) or get_default_db_path())
+    path = Path(explicit) if explicit else run_store_path(args.run_id)
     resolved = path.resolve()
     if not resolved.is_file():
         print(f"Error: Database not found at {resolved}", file=sys.stderr)

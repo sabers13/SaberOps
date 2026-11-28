@@ -779,19 +779,17 @@ def _resolve_revision(repo: Path, rev: str) -> str:
 
 
 def _open_run_database(run_id: str) -> Database | None:
-    """Open the project store that owns ``run_id`` (legacy IDs use the global store)."""
+    """Open the store that actually holds ``run_id`` (project, else owner)."""
     from saberops.db import get_default_db_path
-    from saberops.runtime import db_path_for_run
+    from saberops.runtime import run_store_path
 
     try:
-        resolved = db_path_for_run(run_id)
+        resolved = run_store_path(run_id)
     except Exception as exc:  # noqa: BLE001 - reported as one provenance failure
         raise ProvenanceError(
             f"run '{run_id}' has no readable runtime state: {exc}"
         ) from exc
     owner = get_default_db_path()
-    if resolved is None:
-        return Database(owner)
     return Database(resolved, owner_db=Database(owner))
 
 

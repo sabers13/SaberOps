@@ -148,13 +148,16 @@ def project_db_path_for_repo(repo_path: Path | str, state_root: Path | str | Non
 
 
 def db_path_for_run(run_id: str, state_root: Path | str | None = None) -> Path | None:
-    """Return the project-local database owning ``run_id``.
+    """Return the project-local database named by ``run_id``'s project segment.
 
     ``None`` means the run ID carries no project segment, i.e. it is a genuine
     legacy ID and the caller should use the preserved global store.  A
     project-scoped ID whose state cannot be resolved raises
     :class:`ProjectStateUnavailableError` instead: it must never be treated as
     a legacy run.
+
+    This answers only where the ID *claims* to live.  Use
+    :func:`run_store_path` to open the store that actually holds the row.
     """
     project_id = project_id_from_run_id(run_id)
     if project_id is None:
@@ -167,3 +170,50 @@ def db_path_for_run(run_id: str, state_root: Path | str | None = None) -> Path |
             f"is not available under {root}"
         )
     return state_dir / "orchestrator.db"
+
+
+def _store_holds_run(db_path: Path, run_id: str) -> bool:
+    """Read-only probe: does the store at ``db_path`` contain this run row?"""
+    path = Path(db_path)
+    if not path.is_file():
+        return False
+    try:
+        return Database(path, read_only=True).get_run(run_id) is not None
+    except Exception:  # noqa: BLE001 - an unreadable store is simply not a match
+        return False
+
+
+def run_store_path(run_id: str, state_root: Path | str | None = None) -> Path:
+    """Return the database file that actually holds ``run_id``.
+
+    Runtime state is project-local, but a run's owning store is not decided by
+    its ID alone: a scheduler-dispatched job, and every successor that
+    ``resume_job`` or the reject-with-a-note flow starts for it, is written to
+    the owner store that holds the job while still minting a project-scoped run
+    ID.  The row is therefore looked up where it is stored: the owning
+    project's store when it is there, otherwise the global owner store.
+
+    Only an ID that neither store holds resolves to the project store its ID
+    names, so the caller's not-found diagnostic still names that project.  A
+    project-scoped ID whose state is gone stays fail-closed with
+    :class:`ProjectStateUnavailableError` unless the global store really does
+    hold the row.
+    """
+    owner_path = get_default_db_path()
+    try:
+        claimed = (
+            db_path_for_run(run_id)
+            if state_root is None
+            else db_path_for_run(run_id, state_root)
+        )
+    except ProjectStateUnavailableError:
+        if _store_holds_run(owner_path, run_id):
+            return owner_path
+        raise
+    if claimed is None or claimed.resolve() == owner_path.resolve():
+        return owner_path
+    if _store_holds_run(claimed, run_id):
+        return claimed
+    if _store_holds_run(owner_path, run_id):
+        return owner_path
+    return claimed
