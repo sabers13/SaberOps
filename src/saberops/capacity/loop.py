@@ -1143,6 +1143,23 @@ def scheduler_tick(
                 ran=False, reason="storage_infra", storage_infra_reason=guard_reason
             )
 
+    # Optional owner concurrency ceilings (ADR-0118).  The ledger is read once
+    # per tick so a CLI change applies on the next tick.  Unset is the default
+    # and leaves memory-based admission exactly as it was.  A corrupt or
+    # tampered ledger fails the tick closed instead of silently dropping the
+    # owner's ceilings.
+    from saberops.config import ConfigError, current_workflow_settings, owner_config_ledger
+
+    try:
+        workflow_settings = current_workflow_settings(owner_config_ledger())
+    except ConfigError:
+        logging.getLogger(__name__).exception(
+            "owner workflow settings unreadable; refusing dispatch"
+        )
+        return TickResult(ran=False, reason="config_unreadable")
+    task_ceiling = workflow_settings.max_concurrent_tasks
+    project_ceiling = workflow_settings.max_worker_sessions_per_project
+
     status_fn = run_status or (lambda r_id: _lookup_run_status(db, r_id))
     # One status snapshot per tick: the fail-closed RUNNING guard, the RUNNING
     # reconciler and the preemption reconciler all ask about the same runs,
@@ -1583,6 +1600,8 @@ def scheduler_tick(
         running_counts=running_counts,
         reservations=charges,
         global_slot_limit=effective_global_limit,
+        max_concurrent_tasks=task_ceiling,
+        max_worker_sessions_per_project=project_ceiling,
         background_min_pace=background_min_pace,
         readiness_states=readiness_map if readiness_map else None,
         dependency_blockers=blockers,

@@ -129,6 +129,8 @@ def schedule(
     running_counts: Mapping[str, int] | None = None,
     reservations: Mapping[tuple[str, str], float] | None = None,
     global_slot_limit: int | None = None,
+    max_concurrent_tasks: int | None = None,
+    max_worker_sessions_per_project: int | None = None,
     background_min_pace: float = 4.0,
     readiness_states: Mapping[Any, Any] | None = None,
     dependency_blockers: Mapping[str, DependencyBlocker] | None = None,
@@ -152,6 +154,11 @@ def schedule(
     - A global aggregate ceiling (``global_slot_limit``) blocks dispatch once
       the number of top-level RUNNING jobs plus same-tick simulated starts
       reaches the ceiling, independent of pool mapping.
+    - Two optional owner ceilings (ADR-0118) are applied on top of the memory
+      budget, and only when set.  ``max_concurrent_tasks`` caps every top-level
+      RUNNING job; ``max_worker_sessions_per_project`` caps RUNNING jobs per
+      repository.  A job past a ceiling waits with ``CEILING`` and the ceiling
+      named in its details; nothing is refused and no running job is stopped.
     - ``blocked_providers`` is a provider -> reason map for vendor CLIs
       whose version change is unverified or whose repair is outstanding.  A
       blocked candidate is never admitted; the job falls through to the next
@@ -167,6 +174,11 @@ def schedule(
     # Counts every top-level RUNNING job supplied by the caller, including
     # jobs with no capacity_reservations row or unknown pool mapping.
     global_running = len(running)
+    # Owner ceiling accounting: running jobs per repository, plus same-tick
+    # simulated starts below, so two ready jobs never overshoot one ceiling.
+    project_running: dict[str, int] = {}
+    for running_job in running:
+        project_running[running_job.repo] = project_running.get(running_job.repo, 0) + 1
 
     # Sort queued jobs according to deterministic priority order
     sorted_jobs = sorted(queued, key=_job_sort_key)
@@ -206,6 +218,40 @@ def schedule(
                     )
                 )
                 continue
+
+        # Optional owner ceilings (ADR-0118).  They are applied only when the
+        # owner set them, on top of the memory budget, and they only delay a
+        # start: no job is refused and no running job is stopped.
+        if max_concurrent_tasks is not None and global_running >= max_concurrent_tasks:
+            decisions.append(
+                WaitDecision(
+                    job=job,
+                    reason=WaitingReason.CEILING.value,
+                    details={
+                        "ceiling": "max_concurrent_tasks",
+                        "running": global_running,
+                        "limit": max_concurrent_tasks,
+                    },
+                )
+            )
+            continue
+        if (
+            max_worker_sessions_per_project is not None
+            and project_running.get(job.repo, 0) >= max_worker_sessions_per_project
+        ):
+            decisions.append(
+                WaitDecision(
+                    job=job,
+                    reason=WaitingReason.CEILING.value,
+                    details={
+                        "ceiling": "max_worker_sessions_per_project",
+                        "project": job.repo,
+                        "running": project_running.get(job.repo, 0),
+                        "limit": max_worker_sessions_per_project,
+                    },
+                )
+            )
+            continue
 
         # Global aggregate ceiling. Enforced here rather than only
         # through admit() so a full ceiling blocks dispatch even when the
@@ -413,6 +459,7 @@ def schedule(
                 for pid in all_drawn:
                     simulated_running[pid] = simulated_running.get(pid, 0) + 1
                 global_running += 1
+                project_running[job.repo] = project_running.get(job.repo, 0) + 1
 
                 # Decrement budget across ALL drawn pools and windows
                 for draw in best.draws:

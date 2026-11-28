@@ -2551,6 +2551,54 @@ def build_parser() -> argparse.ArgumentParser:
     scheduler_status.add_argument("--db", type=str, default=None, help="Path to SQLite database.")
     scheduler_status.add_argument("--json", action="store_true", help="JSON output")
 
+    # orch config show | set NAME=VALUE ... | clear NAME ...
+    config_parser = subparsers.add_parser(
+        "config",
+        help="Show or change owner-approved workflow settings.",
+    )
+    config_sub = config_parser.add_subparsers(dest="config_command", required=True)
+    config_show = config_sub.add_parser(
+        "show", help="Show the effective owner-approved workflow settings."
+    )
+    config_show.add_argument("--json", action="store_true", help="JSON output")
+    config_set = config_sub.add_parser(
+        "set",
+        help=(
+            "Set workflow settings (NAME=VALUE; NAME=none clears an optional"
+            " ceiling) and record the owner approval."
+        ),
+    )
+    config_set.add_argument(
+        "changes",
+        nargs="+",
+        metavar="NAME=VALUE",
+        help="One or more setting assignments, e.g. max_concurrent_tasks=2.",
+    )
+    config_set.add_argument(
+        "--rationale",
+        type=str,
+        default="owner workflow setting change",
+        help="Recorded rationale for the approved decision.",
+    )
+    config_set.add_argument("--json", action="store_true", help="JSON output")
+    config_clear = config_sub.add_parser(
+        "clear", help="Clear one or both optional concurrency ceilings."
+    )
+    config_clear.add_argument(
+        "settings",
+        nargs="+",
+        choices=list(_OPTIONAL_CONCURRENCY_SETTINGS),
+        metavar="NAME",
+        help="Optional ceiling to clear.",
+    )
+    config_clear.add_argument(
+        "--rationale",
+        type=str,
+        default="owner cleared an optional concurrency ceiling",
+        help="Recorded rationale for the approved decision.",
+    )
+    config_clear.add_argument("--json", action="store_true", help="JSON output")
+
     # orch capacity show [--json]
     capacity_parser = subparsers.add_parser(
         "capacity",
@@ -7894,8 +7942,28 @@ def handle_scheduler_start(args: argparse.Namespace) -> int:
     return 0
 
 
+def _owner_ceiling_view() -> tuple[dict[str, int | None], str | None, str | None]:
+    """Return the two optional ceilings, the config error, and the tip id."""
+    from saberops.config import ConfigError, current_workflow_settings, owner_config_ledger
+
+    ledger = owner_config_ledger()
+    try:
+        settings = current_workflow_settings(ledger)
+    except ConfigError as exc:
+        return {}, str(exc), None
+    tip = ledger.tip_for("config")
+    return (
+        {
+            "max_concurrent_tasks": settings.max_concurrent_tasks,
+            "max_worker_sessions_per_project": settings.max_worker_sessions_per_project,
+        },
+        None,
+        tip.decision_id if tip is not None else None,
+    )
+
+
 def handle_scheduler_status(args: argparse.Namespace) -> int:
-    """Handle `orch scheduler status`: liveness, last tick and last error."""
+    """Handle `orch scheduler status`: liveness, last tick, last error, ceilings."""
     from types import SimpleNamespace
 
     from saberops.capacity.loop import read_scheduler_status
@@ -7904,8 +7972,17 @@ def handle_scheduler_status(args: argparse.Namespace) -> int:
     db_path = getattr(args, "db", None)
     db = _Database(db_path) if db_path else _Database()
     status = read_scheduler_status(SimpleNamespace(db_path=db.db_path))
+    ceilings, config_error, config_decision = _owner_ceiling_view()
+    payload = {
+        **status,
+        "db": str(db.db_path),
+        "ceilings": ceilings,
+        "config_decision": config_decision,
+    }
+    if config_error is not None:
+        payload["config_error"] = config_error
     if getattr(args, "json", False):
-        print(json.dumps({**status, "db": str(db.db_path)}, indent=2, sort_keys=True))
+        print(json.dumps(payload, indent=2, sort_keys=True))
         return 0
     state = "running" if status["running"] else "not running"
     print(f"Scheduler  : {state}")
@@ -7927,8 +8004,180 @@ def handle_scheduler_status(args: argparse.Namespace) -> int:
         print("Last error : none recorded")
     if status.get("stopped_at"):
         print(f"Stopped    : {status['stopped_at']}")
+    if config_error is not None:
+        print(f"Ceilings   : unreadable ({config_error})")
+    elif all(value is None for value in ceilings.values()):
+        print("Ceilings   : none (memory-based admission alone)")
+    else:
+        rendered = ", ".join(
+            f"{name}={'unset' if value is None else value}"
+            for name, value in ceilings.items()
+        )
+        print(f"Ceilings   : {rendered}")
+        print(
+            "Ceiling rule: a job past a set ceiling waits (CEILING); "
+            "running work is never stopped"
+        )
     print(f"Database   : {db.db_path}")
     return 0
+
+
+_OPTIONAL_CONCURRENCY_SETTINGS = (
+    "max_concurrent_tasks",
+    "max_worker_sessions_per_project",
+)
+
+
+def _parse_config_value(raw: str) -> object:
+    """Parse one CLI ``NAME=VALUE`` token; ``none``/``unset`` clears a ceiling."""
+    text = raw.strip()
+    if text.lower() in {"none", "unset", "null"}:
+        return None
+    try:
+        return int(text)
+    except ValueError:
+        pass
+    try:
+        return float(text)
+    except ValueError:
+        # Config validation names the field and reports the bad type.
+        return text
+
+
+def _render_workflow_settings(settings: Any) -> list[tuple[str, str]]:
+    from dataclasses import fields
+
+    rendered: list[tuple[str, str]] = []
+    for field_info in fields(settings):
+        value = getattr(settings, field_info.name)
+        rendered.append((field_info.name, "unset" if value is None else str(value)))
+    return rendered
+
+
+def _record_config_change(
+    changes: dict[str, object], *, rationale: str, as_json: bool
+) -> int:
+    from saberops.config import (
+        ConfigError,
+        approve_config_proposal,
+        current_workflow_settings,
+        owner_config_ledger,
+        propose_config_change,
+    )
+
+    ledger = owner_config_ledger()
+    try:
+        proposal = propose_config_change(
+            current_workflow_settings(ledger),
+            changes,
+            rationale=rationale,
+            proposed_by="owner",
+        )
+        decision = approve_config_proposal(
+            proposal, ledger=ledger, approved_by="owner"
+        )
+    except ConfigError as exc:
+        print(f"[!] {exc}", file=sys.stderr)
+        return 2
+    if as_json:
+        print(
+            json.dumps(
+                {
+                    "changed": list(proposal.changed),
+                    "settings": proposal.settings.as_dict(),
+                    "decision_id": decision.decision_id,
+                    "rationale": rationale,
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 0
+    print(f"Changed    : {', '.join(proposal.changed)}")
+    for name, value in _render_workflow_settings(proposal.settings):
+        print(f"  {name:38s} {value}")
+    print(f"Decision   : {decision.decision_id}")
+    return 0
+
+
+def handle_config_show(args: argparse.Namespace) -> int:
+    """Handle `orch config show`: the effective owner-approved settings."""
+    from saberops.config import ConfigError, current_workflow_settings, owner_config_ledger
+
+    ledger = owner_config_ledger()
+    try:
+        settings = current_workflow_settings(ledger)
+    except ConfigError as exc:
+        print(f"[!] {exc}", file=sys.stderr)
+        return 2
+    tip = ledger.tip_for("config")
+    decision_id = tip.decision_id if tip is not None else None
+    if getattr(args, "json", False):
+        print(
+            json.dumps(
+                {
+                    "settings": settings.as_dict(),
+                    "decision_id": decision_id,
+                    "ceilings": {
+                        name: getattr(settings, name)
+                        for name in _OPTIONAL_CONCURRENCY_SETTINGS
+                    },
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 0
+    print("Workflow settings (owner-approved config ledger):")
+    for name, value in _render_workflow_settings(settings):
+        print(f"  {name:38s} {value}")
+    if decision_id is not None:
+        print(f"Decision   : {decision_id}")
+    else:
+        print("Decision   : none recorded (canonical defaults)")
+    if all(getattr(settings, name) is None for name in _OPTIONAL_CONCURRENCY_SETTINGS):
+        print("Ceilings   : none (memory-based admission alone)")
+    else:
+        print(
+            "Ceilings   : a job past a set ceiling waits (CEILING); "
+            "running work is never stopped"
+        )
+    return 0
+
+
+def handle_config_set(args: argparse.Namespace) -> int:
+    """Handle `orch config set NAME=VALUE ...` as one owner-approved change."""
+    changes: dict[str, object] = {}
+    for token in args.changes:
+        name, separator, raw = token.partition("=")
+        if not separator or not name.strip():
+            print(
+                f"[!] expected NAME=VALUE, got {token!r}; use NAME=none to clear",
+                file=sys.stderr,
+            )
+            return 2
+        changes[name.strip()] = _parse_config_value(raw)
+    return _record_config_change(
+        changes, rationale=str(args.rationale), as_json=bool(getattr(args, "json", False))
+    )
+
+
+def handle_config_clear(args: argparse.Namespace) -> int:
+    """Handle `orch config clear NAME ...` for the optional concurrency ceilings."""
+    unknown = sorted(set(args.settings) - set(_OPTIONAL_CONCURRENCY_SETTINGS))
+    if unknown:
+        print(
+            "[!] only optional ceilings can be cleared: "
+            f"{', '.join(_OPTIONAL_CONCURRENCY_SETTINGS)} (got {', '.join(unknown)})",
+            file=sys.stderr,
+        )
+        return 2
+    changes: dict[str, object] = {}
+    for name in args.settings:
+        changes[str(name)] = None
+    return _record_config_change(
+        changes, rationale=str(args.rationale), as_json=bool(getattr(args, "json", False))
+    )
 
 
 def handle_scheduler_run(args: argparse.Namespace) -> int:
@@ -9110,6 +9359,13 @@ def _dispatch(args: argparse.Namespace) -> int:
             return handle_scheduler_start(args)
         elif args.scheduler_command == "status":
             return handle_scheduler_status(args)
+    elif args.command == "config":
+        if args.config_command == "show":
+            return handle_config_show(args)
+        elif args.config_command == "set":
+            return handle_config_set(args)
+        elif args.config_command == "clear":
+            return handle_config_clear(args)
     elif args.command == "capacity":
         if args.capacity_command == "show":
             return handle_capacity_show(args)

@@ -139,15 +139,14 @@ def _ledger(tmp_path: Path) -> ConfigLedger:
     return ConfigLedger(config_ledger_path(tmp_path))
 
 
-def test_workflow_settings_defaults_are_3x5(tmp_path: Path) -> None:
-    """Covers: CFG-1 (concurrency defaults are the owner 3x5 ceilings)."""
+def test_workflow_settings_defaults_are_unset_ceilings(tmp_path: Path) -> None:
+    """Covers: CFG-1/ADR-0118 (no count ceiling unless the owner sets one)."""
     settings = default_workflow_settings()
     assert MAX_CONCURRENT_TASKS == 3
     assert MAX_WORKER_SESSIONS_PER_PROJECT == 5
-    assert settings.max_concurrent_tasks == MAX_CONCURRENT_TASKS
-    assert settings.max_worker_sessions_per_project == MAX_WORKER_SESSIONS_PER_PROJECT
-    # The gate-slot budget always hosts the configured worker concurrency.
-    assert settings.gate_light_slots_max >= settings.max_concurrent_tasks
+    assert settings.max_concurrent_tasks is None
+    assert settings.max_worker_sessions_per_project is None
+    assert settings.gate_light_slots_max >= 1
     assert settings.gate_heavy_slots >= 1
 
 
@@ -155,8 +154,12 @@ def test_workflow_settings_fail_closed_on_illegal_values() -> None:
     """Covers: CFG-1 (owner approval is only recorded for valid settings)."""
     with pytest.raises(ConfigError, match="max_concurrent_tasks"):
         WorkflowSettings(max_concurrent_tasks=MAX_CONCURRENT_TASKS + 1)
+    with pytest.raises(ConfigError, match="max_concurrent_tasks"):
+        WorkflowSettings(max_concurrent_tasks=0)
     with pytest.raises(ConfigError, match="max_worker_sessions_per_project"):
         WorkflowSettings(max_worker_sessions_per_project=MAX_WORKER_SESSIONS_PER_PROJECT + 1)
+    with pytest.raises(ConfigError, match="max_worker_sessions_per_project"):
+        WorkflowSettings(max_worker_sessions_per_project=0)
     with pytest.raises(ConfigError, match="gate_light_slots_max"):
         WorkflowSettings(max_concurrent_tasks=3, gate_light_slots_max=2)
     with pytest.raises(ConfigError, match="gate_heavy_slots"):
@@ -190,7 +193,9 @@ def test_proposal_rejects_unknown_noop_and_illegal() -> None:
     with pytest.raises(ConfigError, match="unknown workflow setting"):
         propose_config_change(base, {"not_a_setting": 1}, rationale="r", proposed_by="orch")
     with pytest.raises(ConfigError, match="does not change"):
-        propose_config_change(base, {"max_concurrent_tasks": 3}, rationale="r", proposed_by="orch")
+        propose_config_change(
+            base, {"max_concurrent_tasks": None}, rationale="r", proposed_by="orch"
+        )
     with pytest.raises(ConfigError, match="max_concurrent_tasks"):
         propose_config_change(base, {"max_concurrent_tasks": 9}, rationale="r", proposed_by="orch")
 
@@ -224,6 +229,38 @@ def test_proposal_approval_builds_supersedes_chain(tmp_path: Path) -> None:
     assert d2.supersedes == d1.decision_id
     assert [entry.decision_id for entry in ledger.entries()] == [d1.decision_id, d2.decision_id]
     assert ledger.tip_for("config") == d2
+
+
+def test_optional_ceilings_set_and_clear_roundtrip(tmp_path: Path) -> None:
+    """Covers: ADR-0118 (unset -> set -> unset through the owner-approved path)."""
+    ledger = _ledger(tmp_path)
+    assert current_workflow_settings(ledger).max_concurrent_tasks is None
+    set_proposal = propose_config_change(
+        current_workflow_settings(ledger),
+        {"max_concurrent_tasks": 1, "max_worker_sessions_per_project": 1},
+        rationale="hold one task and one session per project",
+        proposed_by="owner",
+    )
+    assert set_proposal.changed == (
+        "max_concurrent_tasks",
+        "max_worker_sessions_per_project",
+    )
+    approve_config_proposal(set_proposal, ledger=ledger, approved_by="owner")
+    set_settings = current_workflow_settings(ledger)
+    assert set_settings.max_concurrent_tasks == 1
+    assert set_settings.max_worker_sessions_per_project == 1
+    assert WorkflowSettings.from_dict(set_settings.as_dict()) == set_settings
+
+    clear_proposal = propose_config_change(
+        current_workflow_settings(ledger),
+        {"max_concurrent_tasks": None, "max_worker_sessions_per_project": None},
+        rationale="return to memory-based admission",
+        proposed_by="owner",
+    )
+    approve_config_proposal(clear_proposal, ledger=ledger, approved_by="owner")
+    cleared = current_workflow_settings(ledger)
+    assert cleared.max_concurrent_tasks is None
+    assert cleared.max_worker_sessions_per_project is None
 
 
 def test_ledger_is_append_only_and_refuses_forks_and_replays(tmp_path: Path) -> None:

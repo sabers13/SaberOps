@@ -117,6 +117,14 @@ class WaitingReason(StrEnum):
     QUOTA_EVIDENCE_REQUIRED = "QUOTA_EVIDENCE_REQUIRED"
     PREEMPTED = "PREEMPTED"
     CONCURRENCY = "CONCURRENCY"
+    #: The owner set an optional concurrency ceiling (``max_concurrent_tasks``
+    #: host-wide, or ``max_worker_sessions_per_project`` for this repository)
+    #: and it is reached.  The job waits; it is never refused or killed, and a
+    #: lowered ceiling never stops work that is already running.  It clears by
+    #: itself when a running job finishes or the owner clears the ceiling.
+    #: The waiting details name which ceiling applies, its limit and the
+    #: current count.
+    CEILING = "CEILING"
     MEMORY_LOW = "MEMORY_LOW"
     #: The owner mode does not permit autonomous dispatch here.  ``away``
     #: never exceeds the authority preset, so a preset without ``auto_start``

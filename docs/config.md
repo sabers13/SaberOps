@@ -11,22 +11,25 @@ decision in an append-only ledger. The implementation is
 policy for workflow settings: it defines the canonical values, their validation
 rules, and the frozen snapshot/hash that the audit ledger records. It is the
 single declared source of truth for these settings; runtime consumers adopt it
-incrementally (the gate-slot and retention layers still read their own
-frozen constants until a follow-up step imports them from here — see
-"Adoption" below).
+incrementally (the scheduler reads the two optional concurrency ceilings live,
+while the gate-slot and retention layers still read their own frozen constants
+until a follow-up step imports them from here — see "Adoption" below).
 
-Concurrency is **not** a configured count. By default admission follows one
+Concurrency is **not** a configured count by default. Admission follows one
 host-wide memory budget — gate slots and worker launches are derived from live
 memory and reserve before they run ([ADR-0007](decisions/0007-dynamic-memory-budget.md)).
-The two `max_*` concurrency fields below are optional owner
-**upper ceilings**, never a default, a quota, or a target. No runtime consumer
-reads them yet, so admission never enforces a fixed number of tasks or sessions
-even when the owner sets one (see "Adoption").
+The two `max_*` concurrency fields below are optional owner **upper ceilings**,
+never a default, a quota, or a target. Unset (`null`) is the default and means
+memory-based admission alone. When the owner sets one, the scheduler applies it
+on top of the memory budget: a job past the ceiling waits with a visible
+`CEILING` reason, is never refused, and running work is never stopped when a
+ceiling is lowered (see "Adoption" and
+[ADR-0118](decisions/0118-optional-owner-concurrency-ceilings.md)).
 
 | Setting | Canonical value | Meaning |
 | --- | --- | --- |
-| `max_concurrent_tasks` | `3` | Optional upper ceiling on concurrently active tasks; not a default |
-| `max_worker_sessions_per_project` | `5` | Optional upper ceiling on worker sessions per project; not a default |
+| `max_concurrent_tasks` | unset | Optional upper ceiling on concurrently active tasks; unset is memory-only admission |
+| `max_worker_sessions_per_project` | unset | Optional upper ceiling on worker sessions per project; unset is memory-only admission |
 | `gate_heavy_slots` | `1` | Declared heavy gate-slot ceiling; live capacity is dynamic |
 | `gate_light_slots_max` | `8` | Declared light gate-slot ceiling `MAX_LIGHT_SLOTS`; live capacity is dynamic |
 | `evidence_accepted_retention_days` | `90` | Accepted-run evidence retention |
@@ -38,12 +41,14 @@ even when the owner sets one (see "Adoption").
 `WorkflowSettings(...)` validates itself on construction, so an invalid policy
 can never be persisted. The rules are fail-closed:
 
-- `1 <= max_concurrent_tasks <= 3` and `1 <= max_worker_sessions_per_project <= 5`
-  (these bound the declared ceilings only; they are never utilization targets
-  and never the concurrency the runtime applies);
-- `gate_heavy_slots >= 1` and `gate_light_slots_max >= max_concurrent_tasks`
-  (the declared gate-slot budget is validated against the declared worker
-  ceiling; live gate capacity is dynamic);
+- a set `max_concurrent_tasks` is `1..3` and a set
+  `max_worker_sessions_per_project` is `1..5`; either may be unset (`null`).
+  These bound the optional ceilings only; they are never utilization targets
+  and never the concurrency the runtime applies on its own;
+- `gate_heavy_slots >= 1` and, when `max_concurrent_tasks` is set,
+  `gate_light_slots_max >= max_concurrent_tasks` (the declared gate-slot budget
+  is validated against a declared worker ceiling; live gate capacity is
+  dynamic);
 - retention windows are positive and `evidence_other_retention_days` never
   exceeds `evidence_accepted_retention_days`;
 - `failed_scratch_cap_gib >= 0`.
@@ -117,13 +122,29 @@ rejected on read, mirroring `WorkflowSettings.from_dict`.
 
 ## Adoption (current state)
 
-`WorkflowSettings` and `ConfigLedger` are defined here and fully unit-tested, but
-they have **no runtime consumer yet**: no `src/` or `scripts/` module reads them.
-The values they declare are still mirrored by the operative frozen constants in
-`saberops.storage_cleanup` (retention windows), by the gate tools' retained-scratch
-cap in `scripts/gate_tools.py`, and by
-`MAX_LIGHT_SLOTS` in `saberops.gate_runner` / `scripts/gate_tools.py`. That
-mirroring is unavoidable inside this step's Touches (those modules were not
-authorized) and is deliberate: a follow-up step can import the constants from one
-module and delete the duplicates once the owner wires the ledger into the runtime.
-Until then this module is the *declared* policy, not yet the single live source.
+The scheduler is the first runtime consumer. `saberops.capacity.loop` reads the
+active profile's config ledger once per tick and applies the two optional
+concurrency ceilings (H61, [ADR-0118](decisions/0118-optional-owner-concurrency-ceilings.md)):
+
+- `max_concurrent_tasks` caps the number of top-level RUNNING jobs host-wide;
+- `max_worker_sessions_per_project` caps RUNNING jobs in one repository.
+
+An unset ceiling is `null` and reads as "no count limit"; the tick behaves
+exactly as before. A set ceiling is applied on top of the memory budget, so a
+job past it is parked on the QUEUED side with `waiting_reason=CEILING` and its
+waiting details name the ceiling, limit and current count. Nothing is refused,
+and lowering or clearing a ceiling never stops running work; the next dispatch
+after the ceiling clears uses memory-based admission again. A corrupt or
+tampered ledger fails the tick closed with `config_unreadable` instead of
+silently dropping the owner's ceilings. `orch scheduler status` prints the
+effective ceilings and what a set one does; `orch config show|set|clear` is the
+owner CLI path for reading and changing them (it records the ordinary
+owner-approved proposal/decision in this ledger, and MCP remains proposal-only).
+
+The other declared values still have **no runtime consumer**: the retention
+windows are mirrored by `saberops.storage_cleanup`, the retained-scratch cap by
+`scripts/gate_tools.py`, the gate-slot settings by the live dynamic gate
+capacity in `saberops.gate_runner` / `scripts/gate_tools.py`, and
+`MAX_LIGHT_SLOTS` in the same modules. That mirroring remains deliberate until a
+follow-up step imports those constants from one module and deletes the
+duplicates.

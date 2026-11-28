@@ -685,6 +685,23 @@ def _job_guidance(job: Any, db: Any | None = None) -> str | None:
             "owner question (or set the away preflight policy) and the job "
             "starts again; independent jobs were not stopped."
         )
+    if waiting == WaitingReason.CEILING:
+        details = _latest_waiting_details(db, job)
+        ceiling = str(details.get("ceiling") or "an optional concurrency ceiling")
+        limit = details.get("limit")
+        setting = (
+            ceiling
+            if ceiling
+            in {"max_concurrent_tasks", "max_worker_sessions_per_project"}
+            else "the ceiling"
+        )
+        suffix = f"={limit}" if limit is not None else ""
+        return (
+            f"The owner's optional concurrency ceiling {ceiling}{suffix} is "
+            "reached. This job waits and starts by itself when running work "
+            "finishes; nothing is refused or stopped. The owner can clear it "
+            f"with `orch config clear {setting}`."
+        )
     if waiting == WaitingReason.REDIRECTED:
         return (
             "This job was redirected: the stopped attempt's work is preserved as a "

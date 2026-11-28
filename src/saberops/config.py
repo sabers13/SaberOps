@@ -569,9 +569,11 @@ def _validation_bool(data: dict[str, Any], name: str, default: bool) -> bool:
 # *supersedes*.  The ledger is evidence: it is never rewritten, so the audit
 # history cannot be altered by a later run.
 
-#: Owner-declared 3x5 concurrency ceiling: at most three
-#: concurrently active tasks and at most five worker sessions per project.  These
-#: are CEILINGS, never utilization targets.
+#: Owner-declared 3x5 concurrency ceiling: at most three concurrently active
+#: tasks and at most five worker sessions per project.  These are the validated
+#: upper bounds for the two *optional* ceilings; the settings themselves are
+#: unset by default (memory-based admission alone, ADR-0007 and ADR-0118) and
+#: are never utilization targets.
 MAX_CONCURRENT_TASKS: Final[int] = 3
 MAX_WORKER_SESSIONS_PER_PROJECT: Final[int] = 5
 
@@ -619,6 +621,13 @@ def _require_int(source: str, name: str, value: object) -> int:
     return value
 
 
+def _require_optional_int(source: str, name: str, value: object) -> int | None:
+    """Validate an optional integer; ``None`` means the owner left it unset."""
+    if value is None:
+        return None
+    return _require_int(source, name, value)
+
+
 def _require_float(source: str, name: str, value: object) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ConfigError(f"{source}: {name} must be a number, got {type(value).__name__}")
@@ -639,10 +648,15 @@ class WorkflowSettings:
     never be persisted: an over-limit concurrency, a non-positive retention, or
     a gate-slot budget that cannot host the configured worker concurrency all
     fail closed at :class:`ConfigError`.
+
+    ``max_concurrent_tasks`` and ``max_worker_sessions_per_project`` are
+    optional owner ceilings (ADR-0118).  ``None`` is the default and means the
+    scheduler applies no count ceiling at all; only a set value is enforced on
+    top of the host memory budget.
     """
 
-    max_concurrent_tasks: int = MAX_CONCURRENT_TASKS
-    max_worker_sessions_per_project: int = MAX_WORKER_SESSIONS_PER_PROJECT
+    max_concurrent_tasks: int | None = None
+    max_worker_sessions_per_project: int | None = None
     gate_heavy_slots: int = DEFAULT_GATE_HEAVY_SLOTS
     gate_light_slots_max: int = DEFAULT_MAX_LIGHT_SLOTS
     evidence_accepted_retention_days: int = DEFAULT_EVIDENCE_ACCEPTED_RETENTION_DAYS
@@ -681,10 +695,10 @@ class WorkflowSettings:
                     f"workflow settings version must be {WORKFLOW_SETTINGS_VERSION}, got {version}"
                 )
         return cls(
-            max_concurrent_tasks=_require_int(
+            max_concurrent_tasks=_require_optional_int(
                 "workflow settings", "max_concurrent_tasks", data.get("max_concurrent_tasks")
             ),
-            max_worker_sessions_per_project=_require_int(
+            max_worker_sessions_per_project=_require_optional_int(
                 "workflow settings",
                 "max_worker_sessions_per_project",
                 data.get("max_worker_sessions_per_project"),
@@ -731,24 +745,30 @@ def validate_workflow_settings(settings: WorkflowSettings) -> None:
 
     Rules (each one is a separate, testable invariant):
 
-    * the 3x5 ceilings are *maximums* -- ``max_concurrent_tasks`` never exceeds
-      :data:`MAX_CONCURRENT_TASKS` and ``max_worker_sessions_per_project`` never
-      exceeds :data:`MAX_WORKER_SESSIONS_PER_PROJECT`;
-    * the gate-slot budget must be able to host the configured worker
-      concurrency (``gate_light_slots_max >= max_concurrent_tasks``) and at
-      least one heavy slot exists;
+    * the optional 3x5 ceilings are *maximums* when set -- a set
+      ``max_concurrent_tasks`` never exceeds :data:`MAX_CONCURRENT_TASKS` and a
+      set ``max_worker_sessions_per_project`` never exceeds
+      :data:`MAX_WORKER_SESSIONS_PER_PROJECT`; ``None`` (unset) is always valid;
+    * the gate-slot budget must be able to host a set worker ceiling
+      (``gate_light_slots_max >= max_concurrent_tasks``) and at least one heavy
+      slot exists;
     * retention windows are positive and the "other" window never outlives the
       "accepted" window;
     * the failed-scratch cap is non-negative.
     """
-    if not 1 <= settings.max_concurrent_tasks <= MAX_CONCURRENT_TASKS:
+    if settings.max_concurrent_tasks is not None and not (
+        1 <= settings.max_concurrent_tasks <= MAX_CONCURRENT_TASKS
+    ):
         raise ConfigError(
-            f"max_concurrent_tasks must be 1..{MAX_CONCURRENT_TASKS}, "
+            f"max_concurrent_tasks must be unset or 1..{MAX_CONCURRENT_TASKS}, "
             f"got {settings.max_concurrent_tasks}"
         )
-    if not 1 <= settings.max_worker_sessions_per_project <= MAX_WORKER_SESSIONS_PER_PROJECT:
+    if settings.max_worker_sessions_per_project is not None and not (
+        1 <= settings.max_worker_sessions_per_project <= MAX_WORKER_SESSIONS_PER_PROJECT
+    ):
         raise ConfigError(
-            f"max_worker_sessions_per_project must be 1..{MAX_WORKER_SESSIONS_PER_PROJECT}, "
+            "max_worker_sessions_per_project must be unset or "
+            f"1..{MAX_WORKER_SESSIONS_PER_PROJECT}, "
             f"got {settings.max_worker_sessions_per_project}"
         )
     if settings.gate_heavy_slots < 1:
@@ -759,7 +779,10 @@ def validate_workflow_settings(settings: WorkflowSettings) -> None:
         raise ConfigError(
             f"gate_light_slots_max must be >= 1, got {settings.gate_light_slots_max}"
         )
-    if settings.gate_light_slots_max < settings.max_concurrent_tasks:
+    if (
+        settings.max_concurrent_tasks is not None
+        and settings.gate_light_slots_max < settings.max_concurrent_tasks
+    ):
         raise ConfigError(
             "gate_light_slots_max must be >= max_concurrent_tasks "
             f"({settings.gate_light_slots_max} < {settings.max_concurrent_tasks})"
@@ -899,6 +922,18 @@ class ConfigDecision:
 def config_ledger_path(state_dir: Path | str) -> Path:
     """Return the append-only configuration audit ledger path for a state dir."""
     return Path(state_dir) / _CONFIG_LEDGER_FILENAME
+
+
+def owner_config_ledger() -> ConfigLedger:
+    """Return the active profile's owner config-decision ledger.
+
+    The owner state directory is resolved at call time, so a scheduler tick or
+    an ``orch`` command reads the same ledger the MCP proposal surface and the
+    owner CLI write.  A missing ledger is an empty history (canonical defaults).
+    """
+    from saberops.paths import saberops_state_dir
+
+    return ConfigLedger(config_ledger_path(saberops_state_dir()))
 
 
 class ConfigLedger:
@@ -1202,6 +1237,7 @@ __all__ = [
     "config_ledger_path",
     "current_workflow_settings",
     "default_workflow_settings",
+    "owner_config_ledger",
     "propose_config_change",
     "record_cleanup_decision",
     "record_decision",

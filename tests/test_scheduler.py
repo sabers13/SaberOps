@@ -54,6 +54,7 @@ def _job(
     role: JobRole = JobRole.BUILD,
     not_before: datetime | None = None,
     size_hint: str | None = None,
+    repo: str = "/tmp/repo",
 ) -> Job:
     req = JobRequirements(
         role=role,
@@ -63,7 +64,7 @@ def _job(
         job_id=job_id,
         idempotency_key=None,
         caller_id="owner",
-        repo="/tmp/repo",
+        repo=repo,
         base_ref="HEAD",
         base_sha="abc123",
         goal=f"goal for {job_id}",
@@ -737,9 +738,9 @@ def test_wait_eta_picks_min_from_exact_or_parsed_decisions() -> None:
     assert d.candidate == c2
 
 
-def _running_job(job_id: str) -> Job:
+def _running_job(job_id: str, repo: str = "/tmp/repo") -> Job:
     return replace(
-        _job(job_id),
+        _job(job_id, repo=repo),
         state=JobState.RUNNING,
         waiting_reason=None,
         current_run_id=f"run_{job_id}",
@@ -845,6 +846,104 @@ def test_schedule_global_ceiling_spans_distinct_pools() -> None:
     assert len(waits) == 1
     # Denied by the shared global ceiling, not by pool exhaustion.
     assert waits[0].reason == WaitingReason.CONCURRENCY.value
+
+
+def test_schedule_optional_task_ceiling_waits_and_admits_after_it_clears() -> None:
+    """Covers: ADR-0118 (a set task ceiling waits; no running job is refused)."""
+    c1 = _cand("codex", "gpt-5.6-sol")
+    snapshot = _make_snapshot(((c1,),))
+    policy = _make_policy({"chatgpt-plus": _make_pool_plan("chatgpt-plus", [("codex", 1.0)])})
+    running = [_running_job("run_0")]
+    queued = [
+        _job("q_old", created_at=_NOW - timedelta(minutes=2)),
+        _job("q_new", created_at=_NOW - timedelta(minutes=1)),
+    ]
+
+    blocked = schedule(
+        now=_NOW,
+        queued=queued,
+        running=running,
+        routing_snapshot=snapshot,
+        policy=policy,
+        quota_states=[_global_quota("chatgpt-plus", "codex")],
+        max_concurrent_tasks=1,
+    )
+    waits = [d for d in blocked if isinstance(d, WaitDecision)]
+    assert not [d for d in blocked if isinstance(d, DispatchDecision)]
+    assert len(waits) == 2
+    assert all(w.reason == WaitingReason.CEILING.value for w in waits)
+    assert all(w.details["ceiling"] == "max_concurrent_tasks" for w in waits)
+    assert all(w.details["limit"] == 1 for w in waits)
+
+    # The same queue dispatches once nothing is running: the wait never
+    # turned the jobs into refusals.
+    after = schedule(
+        now=_NOW,
+        queued=queued,
+        routing_snapshot=snapshot,
+        policy=policy,
+        quota_states=[_global_quota("chatgpt-plus", "codex")],
+        max_concurrent_tasks=1,
+    )
+    dispatches = [d for d in after if isinstance(d, DispatchDecision)]
+    waits = [d for d in after if isinstance(d, WaitDecision)]
+    assert [d.job.job_id for d in dispatches] == ["q_old"]
+    assert [w.job.job_id for w in waits] == ["q_new"]
+
+
+def test_schedule_optional_project_ceiling_is_per_project() -> None:
+    """Covers: ADR-0118 (a same-project job waits; another project still starts)."""
+    c1 = _cand("codex", "gpt-5.6-sol")
+    snapshot = _make_snapshot(((c1,),))
+    policy = _make_policy({"chatgpt-plus": _make_pool_plan("chatgpt-plus", [("codex", 1.0)])})
+    queued = [
+        _job("same_old", repo="/tmp/a", created_at=_NOW - timedelta(minutes=3)),
+        _job("same_new", repo="/tmp/a", created_at=_NOW - timedelta(minutes=2)),
+        _job("other", repo="/tmp/b", created_at=_NOW - timedelta(minutes=1)),
+    ]
+
+    decisions = schedule(
+        now=_NOW,
+        queued=queued,
+        routing_snapshot=snapshot,
+        policy=policy,
+        quota_states=[_global_quota("chatgpt-plus", "codex")],
+        max_worker_sessions_per_project=1,
+    )
+    dispatches = [d for d in decisions if isinstance(d, DispatchDecision)]
+    waits = [d for d in decisions if isinstance(d, WaitDecision)]
+    assert [d.job.job_id for d in dispatches] == ["same_old", "other"]
+    assert [w.job.job_id for w in waits] == ["same_new"]
+    assert waits[0].reason == WaitingReason.CEILING.value
+    assert waits[0].details["ceiling"] == "max_worker_sessions_per_project"
+    assert waits[0].details["project"] == "/tmp/a"
+    assert waits[0].details["limit"] == 1
+
+
+def test_schedule_optional_ceilings_unset_impose_no_count() -> None:
+    """Covers: ADR-0118 (the default, ``None``, changes nothing)."""
+    c1 = _cand("codex", "gpt-5.6-sol")
+    snapshot = _make_snapshot(((c1,),))
+    pool = _make_pool_plan("chatgpt-plus", [("codex", 1.0)], red_line_pct=0.0)
+    policy = _make_policy({"chatgpt-plus": pool})
+    running = [_running_job("run_0")] * 3
+    jobs = [
+        _job(f"j{i}", repo="/tmp/a", created_at=_NOW - timedelta(minutes=10 - i))
+        for i in range(3)
+    ]
+
+    decisions = schedule(
+        now=_NOW,
+        queued=jobs,
+        running=running,
+        routing_snapshot=snapshot,
+        policy=policy,
+        quota_states=[_global_quota("chatgpt-plus", "codex")],
+        max_concurrent_tasks=None,
+        max_worker_sessions_per_project=None,
+    )
+    assert all(isinstance(d, DispatchDecision) for d in decisions)
+    assert len(decisions) == 3
 
 
 def test_schedule_global_ceiling_absent_is_unbounded() -> None:
