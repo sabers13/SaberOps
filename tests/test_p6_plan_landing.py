@@ -8,8 +8,9 @@ lane makes that cost explicit and bounded:
   the exact ``orch refresh <run>`` command for a stale candidate;
 * an accepted lane marks its siblings stale without touching their evidence;
 * owner-enabled ``auto_refresh`` rebuilds stale candidates one per tick in
-  landing order through E6 (fresh gate, fresh independent review), records
-  ``plan_lane_refreshed`` and never accepts or pushes;
+  landing order through E6 (fresh gate; the identical change keeps its review
+  as a carried review, ADR-0116), records ``plan_lane_refreshed`` and never
+  accepts or pushes;
 * a failed refresh is a visible lane failure (``refresh-failed``) that stops
   the queue instead of retrying every tick or stalling silently;
 * closing the planning CLI pauses refresh spending with everything else.
@@ -49,6 +50,7 @@ from saberops.plan_runner import (
     wave_sort_key,
 )
 from saberops.plan_state import plan_state_path, project_plan_state
+from saberops.review_carry import carried_review_for
 from saberops.run_creation import RunRequest, resolve_effective_run_config
 from saberops.runtime_gate import mark_presence_known, refresh_gate
 from saberops.supervisor import RunSupervisor
@@ -340,14 +342,20 @@ def test_auto_refresh_rebuilds_in_landing_order_without_accepting(
     refreshed_run = db.get_run(refreshed_b)
     assert refreshed_run is not None and refreshed_run.status is RunStatus.COMPLETED
     assert refreshed_run.base_commit == head
-    # Re-gated and independently re-reviewed on the refreshed commit.
+    # Re-gated on the refreshed commit; the identical change keeps its review
+    # as a carried review instead of dispatching a duplicate (ADR-0116).
     new_attempt = db.get_attempts_for_run(refreshed_b)[-1]
     assert new_attempt.commit_sha is not None
     assert new_attempt.commit_sha != old_b.commit_sha
     checks = db.get_checks_for_run(refreshed_b)
     assert checks and checks[-1].passed is True
-    new_reviews = {review.id for review in db.get_reviews_for_run(refreshed_b)}
-    assert new_reviews and new_reviews.isdisjoint(old_b_reviews)
+    assert db.get_reviews_for_run(refreshed_b) == []
+    carried = carried_review_for(db, refreshed_b, new_attempt.commit_sha)
+    assert carried is not None
+    assert carried.source_review_id in old_b_reviews
+    assert recorded["review_carried"] is True
+    assert not db.get_events_by_type(refreshed_b, "review_started")
+    assert AcceptEngine(db).check_accept_eligibility(refreshed_b).eligible is True
     # Linked into the lane's run chain and still awaiting the owner.
     job_b = _lane_job(db, "B")
     assert job_b.run_ids == (runs["B"].id, refreshed_b)

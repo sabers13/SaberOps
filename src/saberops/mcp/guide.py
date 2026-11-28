@@ -324,8 +324,11 @@ stays attended.
    chat to submit it afterwards. If you submitted it without `depends_on` and the
    first job is accepted, the second reports a stale base with its work and
    evidence preserved; request `refresh_candidate` with the stale run ID. The
-   refreshed candidate receives fresh checks and review; the owner accepts it
-   separately.
+   refreshed candidate always receives fresh checks; when its change is
+   identical to the reviewed one (same stable patch id) it keeps that passing
+   review as a carried review (`review_carried` in the result and
+   `carried_review` in `get_job`), otherwise it is reviewed fresh. The owner
+   accepts it separately.
 
 ## Plans
 - When the owner works from a tracked `PLAN.md`, call `submit_plan` with the

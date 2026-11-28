@@ -753,6 +753,7 @@ def _job_result(db: Any, job: Any) -> dict[str, Any]:
         owner_action_view,
         review_refusal_view,
     )
+    from saberops.review_carry import carried_review_view
     from saberops.scout import latest_report
 
     report: dict[str, Any] | None = None
@@ -770,6 +771,11 @@ def _job_result(db: Any, job: Any) -> dict[str, Any]:
         "worker": _chosen_worker(db, job),
         "report": report,
         "review": review_refusal_view(db, job),
+        "carried_review": (
+            carried_review_view(db, owner_view["run_id"])
+            if owner_view["run_id"] is not None
+            else None
+        ),
         "usage": job_usage_view(db, job),
     }
     if owner_view["candidate_sha"] is not None:
@@ -968,6 +974,8 @@ def _catch_up_review(
         "model": chosen["model"],
         "created_at": chosen["created_at"],
         "excerpt": chosen["summary_excerpt"],
+        "carried": bool(chosen.get("carried")),
+        "carried_from_review_id": chosen.get("carried_from_review_id"),
     }
 
 

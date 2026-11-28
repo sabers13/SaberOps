@@ -2513,6 +2513,8 @@ def _refresh_lane(
             "source_base_sha": lane.base_commit,
             "target_base_sha": target_head,
             "candidate_sha": candidate_sha,
+            "review_carried": bool(result.get("review_carried")),
+            "review_id": result.get("review_id"),
         },
         now=now,
     )
@@ -2579,7 +2581,8 @@ def refresh_stale_plan_candidates(
     Runs only for plans whose owner turned ``auto_refresh`` on, only while work
     is not paused (the same gate and planning-session check lane submission
     uses), and at most :data:`MAX_REFRESHES_PER_TICK` lane per tick.  It reuses
-    :func:`saberops.refresh.refresh_candidate`, which re-gates and re-reviews
+    :func:`saberops.refresh.refresh_candidate`, which re-gates and either
+    carries the identical reviewed change's review (ADR-0116) or re-reviews
     the new candidate in isolation; it never accepts and never pushes.  A
     failed refresh records ``plan_lane_refresh_failed`` and stops the queue.
     """

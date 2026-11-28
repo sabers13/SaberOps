@@ -1,6 +1,7 @@
 # ADR-0008: Acceptance and review evidence bind to the candidate commit
 
-- **Status:** Accepted; implemented by Phase 1 lanes C10 and F15
+- **Status:** Accepted; implemented by Phase 1 lanes C10 and F15; rule 4
+  amended by [ADR-0116](0116-a-refreshed-identical-change-keeps-its-review.md)
 - **Date:** 2026-11-19
 - **Decider:** Saber (owner), Phase 1 plan lanes C10 and F15
 - **Related:** [ADR-0001](0001-saberops-engine-mcp-first.md) invariant 3,
@@ -27,8 +28,16 @@ therefore able to qualify a different tree for the owner's acceptance.
    requires a review of the current commit, it does not satisfy that
    requirement.
 4. **A refresh produces a new candidate.** The refreshed work gets fresh gate
-   evidence and a fresh review (see [ADR-0006](0006-stale-candidate-refresh.md));
-   the old review never carries over.
+   evidence and, as a rule, a fresh review (see
+   [ADR-0006](0006-stale-candidate-refresh.md)); the old review never carries
+   over. **Amended by [ADR-0116](0116-a-refreshed-identical-change-keeps-its-review.md)
+   (owner, 2026-11-28):** a refresh whose change against its new base is
+   identical to the reviewed change (equal `git patch-id --stable`) carries the
+   source passing candidate-linked review to the refreshed candidate, recorded
+   as a carried review that names the source review, both SHAs and the patch id.
+   The refreshed commit still runs and holds its own gate evidence. Any patch-id
+   difference, a conflict-resolved candidate, a missing or non-passing source
+   review, or a changed review policy still means a fresh review.
 5. **The existing acceptance checks stay:** the target-base check, the final
    compare-and-swap, owner-only acceptance and the recorded evidence.
 
@@ -54,7 +63,10 @@ mode-scoped extension of this decision, implemented by Phase 1 lane F15 in
    candidate must be the run's final successful attempt and must hold its own
    candidate-linked independent review with a substantive approval
    (`PASS`/`PASS_WITH_BACKLOG`). A run-wide review, or the review of a replaced
-   candidate, never qualifies. The read-only acceptance checklist must also be
+   candidate, never qualifies — except the carried review of a refresh that
+   rebuilt the identical change, which qualifies for the refreshed candidate
+   itself ([ADR-0116](0116-a-refreshed-identical-change-keeps-its-review.md)). The
+   read-only acceptance checklist must also be
    green, and the run must carry durable passing gate evidence for that
    attempt; a disabled gate does not qualify.
 3. **The work gate must be open.** Automatic acceptance is work, so closing the
@@ -79,7 +91,9 @@ mode-scoped extension of this decision, implemented by Phase 1 lane F15 in
 ## 3. Consequences
 
 - Replacing a reviewed candidate costs a fresh review before it can be
-  accepted; that is the intended price of a correct guarantee.
+  accepted; that is the intended price of a correct guarantee. The one
+  exception is a refresh that rebuilt the identical change, which carries the
+  source review under [ADR-0116](0116-a-refreshed-identical-change-keeps-its-review.md).
 - The board, MCP and the CLI all show the same eligibility because they read the
   same candidate-linked record.
 - Acceptance cannot silently transfer evidence from one tree to another.

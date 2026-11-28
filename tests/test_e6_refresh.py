@@ -11,10 +11,13 @@ from typing import Any
 import pytest
 from lifecycle_rig import RigEnvironment, build_lifecycle_rig, create_toy_repo
 
+import saberops.refresh as refresh_module
 from saberops.accept import AcceptEngine
+from saberops.candidate_lifecycle import project_candidate_state
 from saberops.cli import build_parser
 from saberops.cli import main as cli_main
 from saberops.config import RunConfig
+from saberops.gate_receipt import find_valid_receipt
 from saberops.git import GitManager
 from saberops.mcp.errors import ToolError
 from saberops.mcp.guide import GUIDE
@@ -26,9 +29,11 @@ from saberops.mcp.tools import (
     ServerContext,
     build_default_registry,
 )
-from saberops.models import DispatchStage, ReviewResult, Run, RunStatus, Tier
+from saberops.models import DispatchStage, Run, RunStatus, Tier
+from saberops.observability.run_report import build_run_report
+from saberops.review_carry import candidate_patch_id, carried_review_for
 from saberops.run_creation import RunRequest, resolve_effective_run_config
-from saberops.service import OrchestratorService, RunOperationError
+from saberops.service import RunOperationError
 from saberops.supervisor import RunSupervisor
 
 pytestmark = pytest.mark.packaged_routing_default
@@ -56,6 +61,8 @@ def _run_job(
     task: str,
     target_file: str,
     content: str,
+    review_enabled: bool = True,
+    review_disabled: bool = False,
 ) -> Run:
     rig.set_worker_mode("commit", target_file=target_file, content=content)
     config: RunConfig = resolve_effective_run_config(
@@ -69,7 +76,8 @@ def _run_job(
             # 15 s per phase was sized for an idle host.
             worker_timeout=60,
             gate_timeout=60,
-            review_enabled=True,
+            review_enabled=review_enabled,
+            review_disabled=review_disabled,
             review_timeout=60,
         )
     )
@@ -157,19 +165,56 @@ def test_refresh_sibling_and_accept_separately(
     new_checks = db.get_checks_for_run(refreshed.id)
     assert new_checks and all(check.passed for check in new_checks)
 
-    # C10 binding: the refreshed SHA has its own bound review; the old review
-    # cannot qualify it.
+    # ADR-0116: the refreshed change is identical to the reviewed one, so the
+    # source review is carried instead of dispatching a duplicate review.
+    assert payload["review_carried"] is True
     new_reviews = db.get_reviews_for_run(refreshed.id)
-    assert new_reviews
-    assert {review.id for review in new_reviews}.isdisjoint(
-        {review.id for review in old_reviews}
-    )
-    assert any(
+    assert new_reviews == []
+    assert not any(
         dispatch.stage == DispatchStage.REVIEW
         and dispatch.candidate_sha == new_attempt.commit_sha
         for dispatch in db.get_dispatch_evidence_for_run(refreshed.id)
     )
+    carried = carried_review_for(db, refreshed.id, new_attempt.commit_sha)
+    assert carried is not None
+    assert carried.source_review_id == old_reviews[-1].id
+    assert carried.source_candidate_sha == old_attempt.commit_sha
+    assert carried.source_base_sha == second.base_commit
+    assert carried.base_sha == base
+    assert carried.candidate_sha == new_attempt.commit_sha
+    assert carried.review.verdict == old_reviews[-1].verdict
+    assert carried.patch_id == candidate_patch_id(
+        rig.repo, second.base_commit, old_attempt.commit_sha
+    ) == candidate_patch_id(rig.repo, base, new_attempt.commit_sha)
+    carried_event = db.get_events_by_type(refreshed.id, "review_carried")[-1]
+    carried_payload = carried_event.payload
+    assert carried_payload is not None
+    assert carried_payload["source_review_id"] == old_reviews[-1].id
+    assert carried_payload["source_candidate_sha"] == old_attempt.commit_sha
+    assert carried_payload["source_base_sha"] == second.base_commit
+    assert carried_payload["candidate_sha"] == new_attempt.commit_sha
+    assert carried_payload["base_sha"] == base
+    assert carried_payload["patch_id"] == carried.patch_id
+    bound, historical = AcceptEngine(db).candidate_review_evidence(
+        refreshed.id, new_attempt.commit_sha
+    )
+    assert bound is not None and bound.id == carried.review.id
+    assert historical is None
+    # The refreshed gate still ran and its own receipt is what acceptance uses.
+    assert payload["review_id"] == carried.review.id
+    assert find_valid_receipt(
+        db, refreshed, candidate_sha=new_attempt.commit_sha
+    ) is not None
     assert AcceptEngine(db).check_accept_eligibility(refreshed.id).eligible is True
+
+    # The planner sees the carried review through the run report and catch_up.
+    report = build_run_report(db, refreshed.id)
+    carried_round = report["review"]["round_detail"][-1]
+    assert carried_round["carried"] is True
+    assert carried_round["carried_from_review_id"] == old_reviews[-1].id
+    assert carried_round["assessed_commit"] == new_attempt.commit_sha
+    projection = project_candidate_state(db, refreshed.id)
+    assert f"carried-from:{old_reviews[-1].id}" in projection.evidence
 
     registry = build_default_registry(ServerContext(db_path=db.db_path))
     spec = registry.get("refresh_candidate")
@@ -181,6 +226,93 @@ def test_refresh_sibling_and_accept_separately(
     assert accepted.final_sha == new_attempt.commit_sha
     assert git(rig.repo, "rev-parse", "HEAD") == new_attempt.commit_sha
     assert (rig.repo / "first.txt").exists() and (rig.repo / "second.txt").exists()
+
+
+def test_refresh_with_a_different_change_gets_a_fresh_review(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADR-0116: only an identical change keeps its review.
+
+    A commit hook changes the refreshed candidate while it is committed, so
+    its diff against the new base no longer matches the source patch id.
+    """
+    rig = build_lifecycle_rig(tmp_path, monkeypatch)
+    db = rig.db()
+    first = _run_job(rig, task="Create first", target_file="first.txt", content="first\n")
+    second = _run_job(rig, task="Create second", target_file="second.txt", content="second\n")
+    old_attempt = db.get_attempts_for_run(second.id)[-1]
+    assert old_attempt.commit_sha is not None
+    AcceptEngine(db).accept_run(first.id)
+    base = git(rig.repo, "rev-parse", "HEAD")
+
+    # Installed only now: the source candidate was committed before the hook.
+    hook = rig.repo / ".git" / "hooks" / "pre-commit"
+    hook.write_text(
+        "#!/bin/sh\nprintf 'changed by hook\\n' >> hook-change.txt\ngit add hook-change.txt\n",
+        encoding="utf-8",
+    )
+    hook.chmod(0o755)
+
+    result = rig.service().refresh_run(second.id)
+    refreshed = db.get_run(result["run_id"])
+    assert refreshed is not None and refreshed.status == RunStatus.COMPLETED
+    assert result["review_carried"] is False
+    new_attempt = db.get_attempts_for_run(refreshed.id)[-1]
+    assert new_attempt.commit_sha is not None
+    source_patch = candidate_patch_id(rig.repo, second.base_commit, old_attempt.commit_sha)
+    new_patch = candidate_patch_id(rig.repo, base, new_attempt.commit_sha)
+    assert source_patch is not None and new_patch is not None
+    assert source_patch != new_patch
+
+    # A fresh candidate-linked review was dispatched as today.
+    assert carried_review_for(db, refreshed.id, new_attempt.commit_sha) is None
+    assert db.get_events_by_type(refreshed.id, "review_carried") == []
+    new_reviews = db.get_reviews_for_run(refreshed.id)
+    assert new_reviews
+    assert any(
+        dispatch.stage == DispatchStage.REVIEW
+        and dispatch.candidate_sha == new_attempt.commit_sha
+        for dispatch in db.get_dispatch_evidence_for_run(refreshed.id)
+    )
+    assert AcceptEngine(db).check_accept_eligibility(refreshed.id).eligible is True
+
+
+def test_refresh_without_a_source_review_gets_a_fresh_review(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADR-0116: a missing source review (owner-disabled here) never carries."""
+    rig = build_lifecycle_rig(tmp_path, monkeypatch)
+    db = rig.db()
+    first = _run_job(rig, task="Create first", target_file="first.txt", content="first\n")
+    second = _run_job(
+        rig,
+        task="Create second",
+        target_file="second.txt",
+        content="second\n",
+        review_disabled=True,
+    )
+    assert db.get_reviews_for_run(second.id) == []
+    AcceptEngine(db).accept_run(first.id)
+
+    result = rig.service().refresh_run(second.id)
+    refreshed = db.get_run(result["run_id"])
+    assert refreshed is not None and refreshed.status == RunStatus.COMPLETED
+    assert result["review_carried"] is False
+    assert db.get_events_by_type(refreshed.id, "review_carried") == []
+    assert db.get_reviews_for_run(refreshed.id)
+    new_attempt = db.get_attempts_for_run(refreshed.id)[-1]
+    assert new_attempt.commit_sha is not None
+    assert any(
+        dispatch.stage == DispatchStage.REVIEW
+        and dispatch.candidate_sha == new_attempt.commit_sha
+        for dispatch in db.get_dispatch_evidence_for_run(refreshed.id)
+    )
+    assert AcceptEngine(db).check_accept_eligibility(refreshed.id).eligible is True
+
+
+def test_patch_id_fails_closed_without_a_repository() -> None:
+    """An unreadable diff never authorizes a carry."""
+    assert candidate_patch_id(Path("/nonexistent"), "a" * 40, "b" * 40) is None
 
 
 def test_refresh_conflict_preserves_original_candidate(
@@ -297,20 +429,19 @@ def test_refresh_detects_target_moving_during_refresh(
     AcceptEngine(db).accept_run(first.id)
     before = _run_ids(rig)
 
-    original_review = OrchestratorService.review_run
     move: dict[str, str | None] = {"sha": None}
 
-    def move_target_then_review(
-        self: OrchestratorService,
-        run_id: str,
-        *args: Any,
-        **kwargs: Any,
-    ) -> ReviewResult:
+    def carry_then_move(*args: Any, **kwargs: Any) -> Any:
+        # Force the fresh-review path (the change would otherwise carry,
+        # ADR-0116) so the move happens inside the refresh and the
+        # post-review target check must catch it.
         if move["sha"] is None:
             move["sha"] = _move_target(rig.repo)
-        return original_review(self, run_id, *args, **kwargs)
+        return None
 
-    monkeypatch.setattr(OrchestratorService, "review_run", move_target_then_review)
+    monkeypatch.setattr(
+        refresh_module, "carry_review_for_refresh", carry_then_move
+    )
 
     with pytest.raises(RunOperationError, match="Target moved during refresh"):
         rig.service().refresh_run(second.id)

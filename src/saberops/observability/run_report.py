@@ -472,7 +472,10 @@ def _review_section(
     # The commit a review assessed lives in its REVIEW dispatch evidence row;
     #: a review row itself carries no SHA, and "the latest commit" is never
     #: substituted for it, so a review of candidate A cannot be attributed to
-    #: a later candidate B.
+    #: a later candidate B.  A carried review (ADR-0116) records its own
+    #: candidate and source review explicitly.
+    from saberops.review_carry import carried_reviews
+
     assessed: dict[str, str | None] = {}
     for dispatch in dispatches:
         if dispatch.stage != DispatchStage.REVIEW:
@@ -480,23 +483,33 @@ def _review_section(
         for key in (dispatch.association_id, dispatch.review_id):
             if key:
                 assessed.setdefault(key, dispatch.candidate_sha)
-    rounds = [
-        {
+    carried_by_id = {item.review.id: item for item in carried_reviews(db, run_id)}
+    all_reviews = list(reviews) + [item.review for item in carried_by_id.values()]
+    rounds = []
+    for review in all_reviews:
+        carried = carried_by_id.get(review.id)
+        assessed_commit = (
+            carried.candidate_sha if carried is not None else assessed.get(review.id)
+        )
+        round_ = {
             "id": review.id,
             "provider": review.provider,
             "model": review.model,
             "verdict": review.verdict.value,
             "created_at": review.created_at,
-            "assessed_commit": assessed.get(review.id),
+            "assessed_commit": assessed_commit,
             "assessed_current_candidate": (
-                candidate_sha != UNKNOWN and assessed.get(review.id) == candidate_sha
+                candidate_sha != UNKNOWN and assessed_commit == candidate_sha
             ),
             "summary_excerpt": _excerpt(review.summary),
+            "carried": carried is not None,
         }
-        for review in reviews
-    ]
-    verdicts = [review.verdict.value for review in reviews]
-    if required is True and not reviews:
+        if carried is not None:
+            round_["carried_from_review_id"] = carried.source_review_id
+            round_["patch_id"] = carried.patch_id
+        rounds.append(round_)
+    verdicts = [review.verdict.value for review in all_reviews]
+    if required is True and not all_reviews:
         gaps.append("independent review is required but no review row is persisted")
     return {
         "review_required": required,
@@ -906,6 +919,24 @@ def _roles_section(
             else str(latest_review.verdict),
             "review_id": latest_review.id,
         }
+    else:
+        # ADR-0116: an identical refresh keeps its review; name the source
+        # reviewer and mark the record so the check role is not reported as
+        # unknown.
+        from saberops.review_carry import carried_reviews
+
+        carried = carried_reviews(db, run.id)
+        if carried:
+            latest_carried = carried[-1]
+            check = {
+                "role": "check",
+                "provider": latest_carried.review.provider or UNKNOWN,
+                "model": latest_carried.review.model or UNKNOWN,
+                "verdict": latest_carried.review.verdict.value,
+                "review_id": latest_carried.review.id,
+                "carried": True,
+                "source_review_id": latest_carried.source_review_id,
+            }
     return {"plan": plan, "build": build, "check": check}
 
 

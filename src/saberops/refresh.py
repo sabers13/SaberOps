@@ -26,6 +26,7 @@ from saberops.provenance import (
     execution_authorized_bases,
     run_project_identity,
 )
+from saberops.review_carry import carry_review_for_refresh
 
 if TYPE_CHECKING:
     from saberops.service import OrchestratorService
@@ -37,8 +38,12 @@ def refresh_candidate(service: OrchestratorService, run_id: str) -> dict[str, An
     The source run, its candidate commit and all of its evidence stay
     untouched.  The refreshed changes are applied to a fresh worktree pinned
     at the target's current commit, then checked and independently reviewed
-    as a new run.  This function never moves the target branch; the owner
-    accepts the refreshed candidate through the ordinary acceptance path.
+    as a new run.  When the refreshed change is identical to the reviewed one
+    (equal stable patch id), the source passing review is carried onto the new
+    candidate instead of dispatching a duplicate review (ADR-0116); the
+    refreshed commit still runs its own gate.  This function never moves the
+    target branch; the owner accepts the refreshed candidate through the
+    ordinary acceptance path.
     """
     db = service.db
     # A refresh creates a new run (a new worker).  While the work gate is
@@ -215,9 +220,23 @@ def refresh_candidate(service: OrchestratorService, run_id: str) -> dict[str, An
             raise RuntimeError(
                 "Refreshed candidate failed its gate or changed during verification."
             )
-        review = service.review_run(new_id, timeout=config.review_timeout)
-        if review.verdict not in (ReviewVerdict.PASS, ReviewVerdict.PASS_WITH_BACKLOG):
-            raise RuntimeError(f"Refreshed candidate review did not pass: {review.verdict.value}")
+        carried = carry_review_for_refresh(
+            db,
+            source_run=source,
+            source_candidate_sha=sha,
+            source_base_sha=source.base_commit,
+            run_id=new_id,
+            candidate_sha=new_sha,
+            base_sha=base,
+        )
+        if carried is None:
+            review = service.review_run(new_id, timeout=config.review_timeout)
+            if review.verdict not in (ReviewVerdict.PASS, ReviewVerdict.PASS_WITH_BACKLOG):
+                raise RuntimeError(
+                    f"Refreshed candidate review did not pass: {review.verdict.value}"
+                )
+        else:
+            review = carried.review
         if (
             GitManager.get_current_branch(repo) != branch
             or GitManager.get_head_commit(repo) != base
@@ -237,7 +256,13 @@ def refresh_candidate(service: OrchestratorService, run_id: str) -> dict[str, An
             new_id,
             "refresh_completed",
             attempt_id=attempt_id,
-            payload={"source_run_id": run_id, "candidate_sha": new_sha, "base_sha": base},
+            payload={
+                "source_run_id": run_id,
+                "candidate_sha": new_sha,
+                "base_sha": base,
+                "review_id": review.id,
+                "review_carried": carried is not None,
+            },
         )
         return {
             "operation": "refresh",
@@ -245,6 +270,8 @@ def refresh_candidate(service: OrchestratorService, run_id: str) -> dict[str, An
             "run_id": new_id,
             "candidate_sha": new_sha,
             "base_sha": base,
+            "review_id": review.id,
+            "review_carried": carried is not None,
         }
     except Exception as exc:
         db.update_run(new_id, RunStatus.FAILED, current_iso_timestamp(), result_summary=str(exc))

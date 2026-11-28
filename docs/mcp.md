@@ -215,11 +215,13 @@ the others stale; the queue names each stale candidate's exact
 `orch refresh <run>` command. The owner may turn on bounded refresh with
 `orch plan-file auto-refresh on` (an owner-only CLI verb, never MCP): at most
 one stale sibling per scheduler tick is rebuilt through the same isolated
-refresh, re-gated and independently re-reviewed, and recorded as
-`plan_lane_refreshed`; it is never accepted and the target is never pushed. A
-failed refresh shows as `refresh-failed` with its error and stops the queue
-until the pair changes, rather than retrying every tick. With auto-refresh off,
-`STATE.md` and the next action give the exact manual command.
+refresh, re-gated, and independently re-reviewed unless its change is identical
+to the reviewed one (same stable patch id), in which case the passing review is
+carried and the `plan_lane_refreshed` event records `review_carried`. It is
+recorded as `plan_lane_refreshed`; it is never accepted and the target is never
+pushed. A failed refresh shows as `refresh-failed` with its error and stops the
+queue until the pair changes, rather than retrying every tick. With
+auto-refresh off, `STATE.md` and the next action give the exact manual command.
 
 `catch_up` is the read-only handoff for a new planning session. It returns the
 original request, the current candidate commit, the latest gate check and

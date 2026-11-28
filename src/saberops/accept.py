@@ -1193,15 +1193,20 @@ class AcceptEngine:
 
         return AcceptEligibility(run_id=run_id, eligible=True, checks=tuple(checks))
 
+    def review_required(self, run_id: str) -> bool:
+        """Public read-only form of the frozen review requirement."""
+        return self._resolve_review_required_from_persisted_run(run_id)
+
     def _resolve_candidate_review(
         self, run_id: str, candidate_sha: str
     ) -> tuple[ReviewResult | None, ReviewResult | None]:
         """Return ``(bound_review, historical_review)`` for ``candidate_sha``.
 
         Matches :func:`saberops.candidate_lifecycle.project_candidate_state`:
-        only reviews linked to a ``REVIEW`` dispatch for ``candidate_sha``
-        count as current review evidence.  Any older/unbound review is returned
-        solely as historical context and never qualifies a new candidate.
+        only reviews linked to a ``REVIEW`` dispatch for ``candidate_sha``, or a
+        carried review recorded for exactly that candidate (ADR-0116), count as
+        current review evidence.  Any older/unbound review is returned solely as
+        historical context and never qualifies a new candidate.
         """
         dispatches = [
             dispatch
@@ -1221,6 +1226,13 @@ class AcceptEngine:
         ]
         if bound_reviews:
             return bound_reviews[-1], None
+        # ADR-0116: a refresh that rebuilt the identical reviewed change
+        # carries the source passing review to this candidate.
+        from saberops.review_carry import carried_review_for
+
+        carried = carried_review_for(self.db, run_id, candidate_sha)
+        if carried is not None:
+            return carried.review, None
         historical = reviews[-1] if reviews else None
         return None, historical
 

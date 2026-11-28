@@ -493,7 +493,10 @@ def project_candidate_state(
 
     # Review evidence bound to the CURRENT candidate only.  Dispatch
     # rows for older candidates (different candidate_sha) are ignored,
-    # as are non-REVIEW stages.
+    # as are non-REVIEW stages.  A carried review (ADR-0116) names the
+    # refreshed candidate itself, so it counts the same way.
+    from saberops.review_carry import carried_review_for
+
     dispatches = [
         dispatch
         for dispatch in db.get_dispatch_evidence_for_run(run_id)
@@ -508,21 +511,29 @@ def project_candidate_state(
         for review in reviews
         if review.id in bound_associations or review.id in bound_review_ids
     ]
+    carried = None
+    if not bound_reviews:
+        carried = carried_review_for(db, run_id, candidate_sha)
+        if carried is not None:
+            bound_reviews.append(carried.review)
     substantive = [review for review in bound_reviews if _is_substantive(review.verdict)]
     if substantive:
         latest = substantive[-1]
+        evidence = [
+            candidate_ref,
+            *gate_refs,
+            f"review:{latest.id}",
+            f"verdict:{latest.verdict.value}",
+        ]
+        if carried is not None and latest.id == carried.review.id:
+            evidence.append(f"carried-from:{carried.source_review_id}")
         return CandidateProjection(
             run_id=run_id,
             candidate_sha=candidate_sha,
             state=CandidateState.REVIEWED,
             verdict=latest.verdict,
             reason="substantive_review_completed",
-            evidence=(
-                candidate_ref,
-                *gate_refs,
-                f"review:{latest.id}",
-                f"verdict:{latest.verdict.value}",
-            ),
+            evidence=tuple(evidence),
             review_required=_resolve_review_required(db, run_id),
         )
     # A bound dispatch whose review already concluded -- even
