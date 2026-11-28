@@ -417,6 +417,23 @@ class GitManager:
         return res.passed and len(res.stdout.strip()) == 0
 
     @staticmethod
+    def unclean_entries(
+        repo_path: Path | str, *, limit: int = 10
+    ) -> tuple[tuple[str, ...], int] | None:
+        """The first ``limit`` dirty entries and the total count, or ``None``.
+
+        ``None`` means the status could not be read at all (not a Git
+        repository, or ``git`` failed), which is different from a clean tree
+        (``((), 0)``).  Only the display is bounded; no entry is ever dropped
+        from the count.
+        """
+        res = run_process(["git", "status", "--porcelain"], cwd=repo_path)
+        if not res.passed:
+            return None
+        lines = [line.rstrip() for line in res.stdout.splitlines() if line.strip()]
+        return tuple(lines[:limit]), len(lines)
+
+    @staticmethod
     def get_default_worktree_base(repo_path: Path | str) -> Path:
         """Compute the default root directory for isolated worktrees.
 

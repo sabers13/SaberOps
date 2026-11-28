@@ -614,9 +614,17 @@ def _recorded_launch_failure(db: Any, run_id: str) -> str | None:
     return None
 
 
-def _record_launch_failure(db: Any, run_id: str, exc: BaseException) -> None:
-    """Persist one failed launch's cause on its run; never raise into dispatch."""
-    reason = f"{type(exc).__name__}: {exc}".strip()
+def record_launch_failure(db: Any, run_id: str, error: BaseException | str) -> None:
+    """Persist one failed launch's cause on its run; never raise into dispatch.
+
+    The dispatch path passes the exception it caught; a detached owner that
+    failed before it adopted its PENDING run passes the same text so the next
+    scheduler tick can settle the run with the real cause instead of the
+    generic "no live execution owner" fallback.
+    """
+    reason = (
+        error if isinstance(error, str) else f"{type(error).__name__}: {error}"
+    ).strip()
     # A launch error can carry a large provider payload; keep the durable
     # owner-visible reason bounded.
     reason = reason[:500]
@@ -670,6 +678,9 @@ def settle_failed_launch(
     detail = _recorded_launch_failure(db, run_id) or (
         "the launch never produced a live execution owner"
     )
+    # A recorded cause often ends its own sentence ("... before running
+    # orch."); never render a doubled period in the owner-visible summary.
+    detail = detail.strip().rstrip(".")
     summary = (
         f"launch failed: {detail}. "
         "Owner action: fix the reported cause, then resubmit the job."
@@ -1892,7 +1903,7 @@ def scheduler_tick(
                     # Keep the cause with the run: the next tick settles the
                     # PENDING run with this exact reason (never a scheduler
                     # exit), and the owner sees it on the failed job.
-                    _record_launch_failure(db, run_id, exc)
+                    record_launch_failure(db, run_id, exc)
                     # A spawned owner may still hold the inherited lock.  Do
                     # not unlock it while its execution state is uncertain.
                     memory_lease.handoff()
@@ -2213,6 +2224,7 @@ __all__ = [
     "acquire_lease",
     "check_lease",
     "read_scheduler_status",
+    "record_launch_failure",
     "release_lease",
     "renew_lease",
     "run_scheduler_loop",

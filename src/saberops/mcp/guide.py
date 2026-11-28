@@ -315,6 +315,9 @@ stays attended.
    Never send `provider`, `model`, `tier`, `billing`, `route`, `quota` or `account`:
    they are refused. SaberOps picks the model on the build route. Say how hard
    the task is with `difficulty`; the engine maps that judgement to a route.
+   `submit_job` refuses a target repository with uncommitted or untracked
+   changes, because a run only starts on a clean tree: the error lists the
+   entries and the fix, so commit, stash, or remove them and submit again.
 3. Several independent tasks: submit one `submit_job` per independent task, each
    with its own distinct `idempotency_key` and non-overlapping scope. The
    scheduler dispatches admitted jobs in parallel across available providers.

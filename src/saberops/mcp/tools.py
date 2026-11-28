@@ -475,7 +475,11 @@ def _submit_job(context: ServerContext, arguments: Mapping[str, Any]) -> dict[st
         coerce_difficulty,
         coerce_job_role,
     )
-    from saberops.jobs.service import IdempotencyConflictError, submit_job
+    from saberops.jobs.service import (
+        DirtyRepositoryError,
+        IdempotencyConflictError,
+        submit_job,
+    )
 
     _deny_requirement_fields(arguments)
     raw_requirements = arguments.get("requirements")
@@ -546,6 +550,10 @@ def _submit_job(context: ServerContext, arguments: Mapping[str, Any]) -> dict[st
         )
     except IdempotencyConflictError as exc:
         raise ToolError(f"idempotency conflict: {exc}") from exc
+    except DirtyRepositoryError as exc:
+        # The tree cannot start a run; the message names the entries and the
+        # fix, so the caller can repair it before submitting again.
+        raise ToolError(str(exc)) from exc
     except ValueError as exc:
         raise InvalidParamsError(f"invalid job: {exc}") from exc
     payload = {

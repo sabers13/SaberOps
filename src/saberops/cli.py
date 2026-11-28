@@ -3315,6 +3315,19 @@ def handle_run(args: argparse.Namespace) -> int:
                     run_id=run_id_clean,
                 )
             except Exception as exc:
+                # A detached owner that dies before it adopts its PENDING run
+                # (a dirty tree, an unreadable policy, a config change) used
+                # to leave the run PENDING and the job RUNNING until the
+                # scheduler guessed "no live execution owner".  Keep the real
+                # cause on the run so the next tick settles it with the fix.
+                try:
+                    from saberops.capacity.loop import record_launch_failure
+
+                    unsettled = db.get_run(run_id_clean)
+                    if unsettled is not None and unsettled.status == RunStatus.PENDING:
+                        record_launch_failure(db, run_id_clean, exc)
+                except Exception:  # noqa: BLE001 - never mask the launch error
+                    pass
                 db.release_execution_owner(
                     run_id_clean,
                     owner_id=owner.owner_id,
@@ -7522,6 +7535,9 @@ def handle_job_submit(args: argparse.Namespace) -> int:
     from saberops.jobs.models import Priority as _Priority
     from saberops.jobs.models import coerce_job_role
     from saberops.jobs.service import (
+        DirtyRepositoryError as _DirtyRepository,
+    )
+    from saberops.jobs.service import (
         IdempotencyConflictError as _IdempotencyConflict,
     )
     from saberops.jobs.service import (
@@ -7558,6 +7574,11 @@ def handle_job_submit(args: argparse.Namespace) -> int:
             idempotency_key=args.idempotency_key,
             routing=None,
         )
+    except _DirtyRepository as exc:
+        # The tree cannot start a run: explain the entries and the fix now
+        # instead of queueing a job that is guaranteed to fail at launch.
+        print(f"[!] {exc}", file=sys.stderr)
+        return 2
     except ValueError as exc:
         print(f"[!] Invalid job: {exc}", file=sys.stderr)
         return 2

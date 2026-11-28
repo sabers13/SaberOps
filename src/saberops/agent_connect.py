@@ -25,7 +25,7 @@ import re
 import shutil
 import subprocess
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -48,6 +48,8 @@ __all__ = [
     "AGENT_MARKER",
     "AGENT_MARKER_TOML",
     "HOST_MODEL",
+    "PROJECT_EXCLUDE_BEGIN",
+    "PROJECT_EXCLUDE_END",
     "PROXIES",
     "PROXY_DESCRIPTION",
     "PROXY_FAMILY",
@@ -82,6 +84,8 @@ __all__ = [
     "install_worker",
     "is_connected",
     "orch_command",
+    "project_exclude_path",
+    "read_project_excludes",
     "remove_agents",
     "remove_skill",
     "remove_worker",
@@ -89,6 +93,7 @@ __all__ = [
     "skill_document",
     "skill_names",
     "skill_path",
+    "update_project_excludes",
     "worker_document",
     "worker_file_path",
 ]
@@ -335,6 +340,11 @@ class ConnectResult:
     #: Rolled-up proxy state: installed | would-install | unchanged | refused |
     #: removed | absent | unsupported (empty when --agents was not used).
     agent_action: str = ""
+    #: Timestamped backup this edit wrote beside a JSON config, if any.
+    backup_path: str = ""
+    #: Repo-relative patterns currently listed in the project's local exclude
+    #: block for SaberOps-generated files (empty for user scope or no repo).
+    excluded: tuple[str, ...] = ()
 
 
 def orch_command() -> str:
@@ -1104,13 +1114,14 @@ def install_agents(
             " Codex lists each proxy by name as a custom agent; install the skill"
             " (`orch connect codex --skill`) so the planner is told to spawn it."
         )
-    return ConnectResult(
+    installed = ConnectResult(
         slug,
         ok,
         message,
         agent_files=tuple(files),
         agent_action=action,
     )
+    return _with_project_excludes(installed, agent, project, dry_run=dry_run)
 
 
 def remove_agents(
@@ -1190,13 +1201,14 @@ def remove_agents(
             directory.parent.rmdir()
         except OSError:
             pass  # another file lives there; leave it in place
-    return ConnectResult(
+    removed = ConnectResult(
         slug,
         ok,
         " ".join(item.message for item in files),
         agent_files=tuple(files),
         agent_action=action,
     )
+    return _with_project_excludes(removed, agent, project, removed=True)
 
 
 def _skill_rollup(files: Sequence[SkillFile], *, dry_run: bool = False) -> str:
@@ -1480,6 +1492,7 @@ def _json_edit(
     path: Path, agent: Agent, *, remove: bool, profile: str | None = None
 ) -> ConnectResult:
     data: dict[str, Any] = {}
+    backup: Path | None = None
     if path.is_file():
         try:
             loaded = json.loads(path.read_text(encoding="utf-8"))
@@ -1502,7 +1515,12 @@ def _json_edit(
     assert isinstance(servers, dict)
     if remove:
         if SERVER_NAME not in servers:
-            return ConnectResult(agent.slug, True, f"{agent.name} was not connected.")
+            return ConnectResult(
+                agent.slug,
+                True,
+                f"{agent.name} was not connected.",
+                backup_path=str(backup) if backup is not None else "",
+            )
         servers.pop(SERVER_NAME)
     else:
         servers[SERVER_NAME] = json.loads(server_snippet(agent, profile=profile))[key][SERVER_NAME]
@@ -1512,7 +1530,12 @@ def _json_edit(
     tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     tmp.replace(path)
     verb = "Disconnected" if remove else "Connected"
-    return ConnectResult(agent.slug, True, f"{verb} {agent.name} ({path}).")
+    return ConnectResult(
+        agent.slug,
+        True,
+        f"{verb} {agent.name} ({path}).",
+        backup_path=str(backup) if backup is not None else "",
+    )
 
 
 def _with_skill(
@@ -1538,6 +1561,196 @@ def _with_skill(
         agent_files=skill.agent_files,
         agent_action=skill.agent_action,
     )
+
+
+#: Managed block in the repository's local ``.git/info/exclude``.  A project
+#: connect writes machine-specific files (absolute ``orch`` path, profile store
+#: bases), so they are local runtime config: never committed by default, but
+#: they must not make the target tree dirty either, because a run only starts
+#: on a clean tree (ADR-0121).
+PROJECT_EXCLUDE_BEGIN = "# >>> SaberOps project connect (generated, machine-specific)"
+PROJECT_EXCLUDE_END = "# <<< SaberOps project connect <<<"
+
+
+def _git_output(project: Path, *args: str) -> str | None:
+    from saberops.process import run_process
+
+    try:
+        result = run_process(["git", *args], cwd=project)
+    except OSError:  # pragma: no cover - git is missing or unreadable
+        return None
+    return result.stdout.strip() if result.passed else None
+
+
+def project_exclude_path(project: Path) -> Path | None:
+    """The repository's local exclude file, or ``None`` outside a repository."""
+    raw = _git_output(project, "rev-parse", "--git-path", "info/exclude")
+    if not raw:
+        return None
+    path = Path(raw)
+    return path if path.is_absolute() else project / path
+
+
+def _managed_block(lines: Sequence[str]) -> tuple[int, int] | None:
+    """Index of the managed block's markers, or ``None`` when it is malformed.
+
+    A half-written block (a begin marker without its end, or the reverse) is
+    never edited: guessing would drop the owner's lines after it.
+    """
+    begin: int | None = None
+    end: int | None = None
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped == PROJECT_EXCLUDE_BEGIN and begin is None:
+            begin = index
+        elif stripped == PROJECT_EXCLUDE_END and begin is not None and end is None:
+            end = index
+    if begin is None or end is None or end < begin:
+        return None
+    return begin, end
+
+
+def _managed_entries(lines: Sequence[str]) -> list[str]:
+    block = _managed_block(lines)
+    if block is None:
+        return []
+    begin, end = block
+    return [line.strip() for line in lines[begin + 1 : end] if line.strip()]
+
+
+def _outside_block(lines: Sequence[str]) -> list[str]:
+    block = _managed_block(lines)
+    if block is None:
+        return list(lines)
+    begin, end = block
+    kept = [*lines[:begin], *lines[end + 1 :]]
+    while kept and not kept[-1].strip():
+        kept.pop()
+    return kept
+
+
+def read_project_excludes(project: Path) -> tuple[str, ...]:
+    """The repo-relative patterns in the managed block (empty when absent)."""
+    path = project_exclude_path(project)
+    if path is None or not path.is_file():
+        return ()
+    try:
+        return tuple(_managed_entries(path.read_text(encoding="utf-8").splitlines()))
+    except OSError:
+        return ()
+
+
+def _exclude_pattern(target: Path, root: Path) -> str | None:
+    try:
+        relative = target.resolve().relative_to(root.resolve())
+    except (OSError, ValueError):
+        return None
+    return "/" + relative.as_posix()
+
+
+def update_project_excludes(
+    project: Path,
+    *,
+    add: Iterable[Path] = (),
+    remove: Iterable[Path] = (),
+) -> tuple[str, ...]:
+    """Add/remove generated paths in the repository's local exclude block.
+
+    Patterns are anchored at the repository root, so a ``--project`` folder
+    below the root still names the right file.  A path outside the repository
+    is never listed.  Best effort by design: an unreadable exclude file leaves
+    the connect result unchanged rather than failing the installation.
+    """
+    path = project_exclude_path(project)
+    root_raw = _git_output(project, "rev-parse", "--show-toplevel")
+    if path is None or not root_raw:
+        return ()
+    root = Path(root_raw)
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
+    except OSError:
+        return ()
+    markers = {line.strip() for line in lines}
+    if (
+        markers & {PROJECT_EXCLUDE_BEGIN, PROJECT_EXCLUDE_END}
+        and _managed_block(lines) is None
+    ):
+        # A half-written block is never edited; guessing could drop owner lines.
+        return ()
+    entries = set(_managed_entries(lines))
+    for target in remove:
+        pattern = _exclude_pattern(target, root)
+        if pattern is not None:
+            entries.discard(pattern)
+    for target in add:
+        pattern = _exclude_pattern(target, root)
+        if pattern is not None:
+            entries.add(pattern)
+    outside = _outside_block(lines)
+    desired = list(outside)
+    if outside:
+        desired.append("")
+    if entries:
+        desired.extend([PROJECT_EXCLUDE_BEGIN, *sorted(entries), PROJECT_EXCLUDE_END])
+    if desired != lines:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("\n".join(desired) + "\n", encoding="utf-8")
+        except OSError:
+            # The exclude is convenience; never claim a write that failed.
+            return ()
+    return tuple(sorted(entries))
+
+
+def project_registration_path(agent: Agent, project: Path) -> Path | None:
+    """The file this agent's own ``mcp add`` writes for a project scope."""
+    if not agent.project_scope:
+        return None
+    if agent.method == "json":
+        return project / agent.project_file if agent.project_file else None
+    return project / ".mcp.json"
+
+
+def _generated_project_paths(agent: Agent, project: Path, result: ConnectResult) -> list[Path]:
+    paths: list[Path] = []
+    registration = project_registration_path(agent, project)
+    if registration is not None:
+        paths.append(registration)
+    paths.extend(Path(item.path) for item in result.skill_files if item.path)
+    paths.extend(Path(item.path) for item in result.agent_files if item.path)
+    if result.backup_path:
+        paths.append(Path(result.backup_path))
+    return paths
+
+
+def _with_project_excludes(
+    result: ConnectResult,
+    agent: Agent,
+    project: Path | None,
+    *,
+    dry_run: bool = False,
+    removed: bool = False,
+) -> ConnectResult:
+    """Keep the target tree clean for a run after a project-scope change."""
+    if project is None or dry_run:
+        return result
+    generated = _generated_project_paths(agent, project, result)
+    present = [item for item in generated if item.exists()]
+    gone = [item for item in generated if not item.exists()]
+    entries = update_project_excludes(
+        project, add=present, remove=gone if removed else ()
+    )
+    if not entries:
+        return result
+    if result.ok and present:
+        message = (
+            f"{result.message} These machine-specific files are listed in the "
+            "repository's local exclude (`.git/info/exclude`), so they never make "
+            "the tree a run needs dirty; commit one deliberately with "
+            "`git add -f <file>`."
+        )
+        return replace(result, message=message, excluded=entries)
+    return replace(result, excluded=entries)
 
 
 def connect(
@@ -1601,12 +1814,14 @@ def connect(
             _with_path_warning(edited.message),
             edited.commands,
             edited.snippet,
+            backup_path=edited.backup_path,
         )
-        return (
+        json_final = (
             _with_skill(json_result, agent, home=home, dry_run=False, project=project)
             if skill
             else json_result
         )
+        return _with_project_excludes(json_final, agent, project)
     if shutil.which(agent.executable) is None and runner is None:
         return ConnectResult(
             slug,
@@ -1661,11 +1876,12 @@ def connect(
     connected = ConnectResult(
         slug, True, _with_path_warning(message), commands=tuple(commands)
     )
-    return (
+    final = (
         _with_skill(connected, agent, home=home, dry_run=False, project=project)
         if skill
         else connected
     )
+    return _with_project_excludes(final, agent, project)
 
 
 def disconnect(
@@ -1704,9 +1920,9 @@ def disconnect(
                 slug, True, f"Disconnected {agent.name}.", commands=(" ".join(argv),)
             )
     if not skill:
-        return res
+        return _with_project_excludes(res, agent, project, removed=True)
     skill_result = remove_skill(slug, home=home, project=project)
-    return replace(
+    final = replace(
         res,
         ok=res.ok and skill_result.ok,
         message=f"{res.message} {skill_result.message}".strip(),
@@ -1715,6 +1931,7 @@ def disconnect(
         skill_action=skill_result.skill_action,
         skill_files=skill_result.skill_files,
     )
+    return _with_project_excludes(final, agent, project, removed=True)
 
 
 def is_connected(

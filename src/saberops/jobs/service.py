@@ -60,6 +60,7 @@ from saberops.run_creation import RunRequest
 __all__ = [
     "CancelResult",
     "CapacityView",
+    "DirtyRepositoryError",
     "IdempotencyConflictError",
     "JobConflictError",
     "JobDispatchSpec",
@@ -281,6 +282,39 @@ def _request_digest(
     return hashlib.sha256(raw).hexdigest()
 
 
+class DirtyRepositoryError(ValueError):
+    """The target repository's tree cannot start a run as it stands.
+
+    A run is never launched on a dirty tree (``orchestrator.run`` refuses), so
+    a submit that would sit in the queue only to fail at launch is refused
+    here, with the entries and the fix the owner has to apply.  It subclasses
+    ``ValueError`` so every existing invalid-input surface still reports it.
+    """
+
+
+def _dirty_tree_refusal(repo: Path | str) -> str | None:
+    """The owner-facing refusal for a dirty target tree, or ``None``."""
+    from saberops.git import GitManager
+
+    entries = GitManager.unclean_entries(repo)
+    if entries is None:
+        # Not a repository (or git is unreadable): the run path reports that
+        # cause itself; a submit-time guess would be wrong.
+        return None
+    shown, total = entries
+    if total == 0:
+        return None
+    listing = "\n".join(f"  {line}" for line in shown)
+    if total > len(shown):
+        listing += f"\n  ... and {total - len(shown)} more"
+    return (
+        f"Target repository '{repo}' has uncommitted or untracked changes, "
+        f"so no run can start there:\n{listing}\n"
+        "Commit, stash, or remove these changes, then submit again. "
+        "SaberOps never runs a job on a dirty tree."
+    )
+
+
 def submit_job(
     db: Any,
     *,
@@ -356,6 +390,9 @@ def submit_job(
             raise IdempotencyConflictError(
                 f"key {key!r} for caller {caller!r} was used with a different request"
             )
+    refusal = _dirty_tree_refusal(repo_abs)
+    if refusal is not None:
+        raise DirtyRepositoryError(refusal)
     ok, _reason = feasible(req, snapshot)
     stamp = _utcnow_iso(now)
     if ok:

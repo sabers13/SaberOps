@@ -1,5 +1,5 @@
 {
-  "logic_lines": 185197,
-  "suppression_comments": 381,
-  "reason": "H63: shared run-store lookup plus the printed-command rig tests, re-recorded after H62"
+  "logic_lines": 185579,
+  "suppression_comments": 383,
+  "reason": "H64 (ADR-0121): dirty-target submit refusal, the detached owner's recorded launch cause, and project-connect local excludes"
 }

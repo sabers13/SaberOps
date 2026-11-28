@@ -542,6 +542,17 @@ back to the user scope (ADR-0110). Cursor has no local skill format, so it
 reports **unsupported**. `--dry-run` prints every exact file and path; a file
 SaberOps did not write is never overwritten or removed.
 
+A project-scope connect writes files that pin the absolute `orch` path and the
+profile's store bases, so they are local runtime configuration. It records them
+in a managed block of the repository's own `.git/info/exclude` (the
+registration file, the project skills/subagents and the timestamped JSON
+backup), so they never make the tree dirty: a run only starts on a clean tree,
+and the first job after a connect therefore starts normally. Lines outside that
+block are never rewritten, `--remove` drops the entries of the files it
+deleted, and committing one on purpose needs `git add -f <file>`. A tracked
+registration file that a connect modifies is still reported as a change; that
+is versioned content the owner commits (ADR-0121).
+
 `--profile` selects the owner profile the registered server runs as and is
 honoured by `orch connect` itself (it is not only read from the ambient
 `SABEROPS_PROFILE`). The entry always carries the resolved store bases next to
