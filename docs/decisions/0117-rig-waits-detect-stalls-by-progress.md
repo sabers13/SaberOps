@@ -56,6 +56,18 @@ characterisation) contain no wall-clock window at all: they drive injected
 clocks or an in-process orchestrator, and their only bound is the suite's
 180 s pytest cap. They are re-run evidence, not code to change (§4).
 
+The owner added one more node to this lane: the H56 validator reproduced
+`tests/test_gate_engine_execution.py::test_slot_pool_concurrent_small_reservations`
+15 times in 400 standalone runs with `EAGAIN` in the memory-ledger reaper. It
+is a genuine race in `scripts/gate_tools.py`, not a timing window to widen.
+`MemoryLedger.try_acquire_nonblocking` and `MemoryLedger.acquire` created the
+holder's `*.lock` file, and only then took its `flock`, both outside the ledger
+lock. `_reap_dead_holders_locked` runs under that lock and treats an *unlocked*
+`*.lock` as a dead owner, so a concurrent reaper could observe the half-created
+holder, take its lock, and unlink it. The live owner then either kept a phantom
+lease (the ledger stopped counting it, so a third reservation entered past the
+budget) or failed its own `flock` with `EAGAIN`.
+
 ## 2. Decision
 
 1. **A rig wait fails only when the run stops recording durable progress.**
@@ -90,6 +102,16 @@ clocks or an in-process orchestrator, and their only bound is the suite's
    host-speed windows with condition waits, and the only new number
    (`RIG_STALL_SECONDS = 90`) is one shared stall detector that every rig wait
    now uses instead of scattered 30/60/90/120 s budgets.
+5. **A holder record is created atomically with its lock.** `MemoryLedger`
+   gained `_open_holder_lock`, which creates the holder's `*.lock` file and
+   takes its exclusive `flock` inside `_locked()`; `acquire` and
+   `try_acquire_nonblocking` both use it. A holder is therefore never observable
+   unlocked, so the reaper cannot reap a live holder and the owner's own lock
+   cannot fail with `EAGAIN`. `tests/test_gate_engine_execution.py` gains
+   `test_concurrent_grants_are_never_reaped_as_dead`, which holds eight
+   simultaneous grants while the reaper scans and asserts every granted lease
+   stays visible, with no exception escaping a thread (it fails on the pre-fix
+   code in every run and passes after).
 
 ## 3. Consequences
 
@@ -110,7 +132,10 @@ clocks or an in-process orchestrator, and their only bound is the suite's
 - Evidence for this change: twenty consecutive repeated runs of every listed
   node under the gate's xdist load, plus the full gate, recorded in the lane's
   commit body. C2B, public-capabilities, hermetic-env and H3 runs are recorded
-  there as unchanged-code repeats.
+  there as unchanged-code repeats. The memory-ledger race was additionally
+  driven at 400 iterations of a two-holder/one-denied loop: 14 failures in the
+  150 pre-fix iterations (`BlockingIOError` and budget under-count) and 0 in
+  400 post-fix iterations.
 
 ## 4. References
 
@@ -121,5 +146,8 @@ clocks or an in-process orchestrator, and their only bound is the suite's
   `tests/benchmark_wave3.py` (`_run_lane_for_real`, `run_advisor_drill`),
   `tests/test_p6_plan_landing.py`, `tests/test_e4_job_evidence.py`,
   `tests/test_c4_parallel_jobs.py`, `tests/test_e6_refresh.py`,
-  `tests/test_p3_plan_state.py`, `tests/test_benchmark_rig.py`.
+  `tests/test_p3_plan_state.py`, `tests/test_benchmark_rig.py`,
+  `scripts/gate_tools.py` (`_open_holder_lock`),
+  `tests/test_gate_engine_execution.py`
+  (`test_concurrent_grants_are_never_reaped_as_dead`).
 - `tests/conftest.py`, [docs/gate.md](../gate.md) "Test policies".

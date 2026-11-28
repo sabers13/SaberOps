@@ -924,6 +924,27 @@ class MemoryLedger:
             finally:
                 fcntl.flock(handle, fcntl.LOCK_UN)
 
+    def _open_holder_lock(self, lock_path: Path) -> IO[str]:
+        """Create one holder's lock file and take its exclusive flock atomically.
+
+        Both steps happen under :meth:`_locked`, the same lock the reaper holds
+        while it decides whether a holder is dead.  A holder file must never be
+        observable *unlocked*: :meth:`_reap_dead_holders_locked` treats an
+        unlocked ``*.lock`` as a dead owner and unlinks it, so creating it
+        outside the ledger lock let a concurrent reaper reap a holder that was
+        still being created.  The live owner then kept a phantom lease (the
+        budget under-counted it and a third reservation entered) or its own
+        ``flock`` failed with ``EAGAIN`` (H60).
+        """
+        with self._locked():
+            lock_file = lock_path.open("a+", encoding="utf-8")
+            try:
+                fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BaseException:
+                lock_file.close()
+                raise
+            return lock_file
+
     def _load_peaks_locked(self) -> dict[str, Any]:
         data = _read_json_dict(self.peaks_path)
         if data is None:
@@ -1429,12 +1450,7 @@ class MemoryLedger:
         holder_id = f"{self._pid()}-{uuid.uuid4().hex[:8]}"
         lock_path = self.holders_dir / f"{holder_id}.lock"
         meta_path = self.holders_dir / f"{holder_id}.json"
-        lock_file = lock_path.open("a+", encoding="utf-8")
-        try:
-            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BaseException:
-            lock_file.close()
-            raise
+        lock_file = self._open_holder_lock(lock_path)
         try:
             avail = self._avail_mem()
             now_wall = float(self._wall_clock())
@@ -1517,12 +1533,7 @@ class MemoryLedger:
         holder_id = f"{self._pid()}-{uuid.uuid4().hex[:8]}"
         lock_path = self.holders_dir / f"{holder_id}.lock"
         meta_path = self.holders_dir / f"{holder_id}.json"
-        lock_file = lock_path.open("a+", encoding="utf-8")
-        try:
-            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BaseException:
-            lock_file.close()
-            raise
+        lock_file = self._open_holder_lock(lock_path)
 
         started_mono = float(self._clock())
         next_notice = started_mono

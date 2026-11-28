@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import threading
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -103,6 +104,80 @@ def test_slot_pool_concurrent_small_reservations(
     release.set()
     for thread in threads:
         thread.join(timeout=5)
+
+
+def _concurrent_grant_round(ledger: Any, errors: list[BaseException]) -> None:
+    """One round of eight simultaneous grants held while the reaper scans."""
+    granted: list[str] = []
+    guard = threading.Lock()
+    ready = threading.Barrier(8)
+    acquired = threading.Barrier(9)
+    release = threading.Event()
+
+    def holder() -> None:
+        try:
+            ready.wait(timeout=10)
+            lease, _reason = ledger.try_acquire_nonblocking("affected", "small")
+            if lease is not None:
+                with guard:
+                    granted.append(lease.holder_id)
+            acquired.wait(timeout=10)
+            if lease is not None:
+                assert release.wait(timeout=10), "release never signalled"
+                lease.release()
+        except BaseException as exc:  # recorded and asserted by the caller
+            with guard:
+                errors.append(exc)
+            ready.abort()
+            acquired.abort()
+
+    threads = [threading.Thread(target=holder) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    # Every thread has finished creating (or refusing) its holder.  A thread
+    # that raised aborts the barrier, so surface its exception here.
+    try:
+        acquired.wait(timeout=15)
+    except threading.BrokenBarrierError:
+        pass
+    assert errors == [], [f"{type(e).__name__}: {e}" for e in errors]
+    # Every lease the threads still hold is visible to the reaper.
+    visible = {record["holder_id"] for record in ledger.active_holders()}
+    assert set(granted) <= visible, (set(granted) - visible, visible)
+    release.set()
+    for thread in threads:
+        thread.join(timeout=10)
+        assert not thread.is_alive(), "holder thread did not finish"
+    assert errors == [], [f"{type(e).__name__}: {e}" for e in errors]
+    assert ledger.active_holders() == []
+
+
+def test_concurrent_grants_are_never_reaped_as_dead(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Covers: a holder created concurrently with a reap is never treated as dead.
+
+    H60: eight threads create and lock their holder files while the same
+    threads' reaper passes scan them.  A holder record must not be observable
+    *unlocked* between ``open()`` and ``flock()``: the old code created it
+    outside the ledger lock, so a concurrent reaper could acquire it, unlink a
+    live holder's record (the budget then under-counted it and a further
+    reservation entered) or make the owner's own ``flock`` fail with ``EAGAIN``.
+    Every granted lease must be visible to the reaper for as long as it is held.
+    """
+    zero = gt.MemoryPressure(0.0, 0.0)
+    ledger = gt.MemoryLedger(
+        tmp_path / "ledger",
+        reserve_bytes=0,
+        available_memory_fn=lambda: 4 * gt.GB,
+        pressure_fn=lambda: zero,
+    )
+    ledger.record_peak("affected", "small", 500 * gt.MIB)
+    monkeypatch.setenv(gt.MEMORY_GUARD_ENV, "1")
+
+    errors: list[BaseException] = []
+    for _round in range(5):
+        _concurrent_grant_round(ledger, errors)
 
 
 def test_host_disk_admission_floor_blocks(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
