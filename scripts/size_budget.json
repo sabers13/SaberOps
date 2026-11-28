@@ -1,5 +1,5 @@
 {
-  "logic_lines": 183257,
+  "logic_lines": 183619,
   "suppression_comments": 377,
-  "reason": "H56: the advisor handle/poll on top of H51-H58 (ADR-0114)"
+  "reason": "H59: a refreshed identical change keeps its review, on top of H55/H56 (ADR-0116)"
 }
