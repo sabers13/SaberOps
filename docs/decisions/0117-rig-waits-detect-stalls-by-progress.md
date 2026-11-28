@@ -68,6 +68,29 @@ holder, take its lock, and unlink it. The live owner then either kept a phantom
 lease (the ledger stopped counting it, so a third reservation entered past the
 budget) or failed its own `flock` with `EAGAIN`.
 
+GitHub CI also flaked on
+`tests/test_session_control.py::test_revision_changes_or_expired_deadline_never_resume_automation[deadline]`
+with "Timed out waiting for control transition" and an `IndexError` at
+`tests/test_session_control.py:254`. Two independent causes, both real:
+
+* The `[deadline]` case gave the product 0.4 seconds of wall clock to cover a
+  whole handshake -- thread start, session registration, a takeover (two
+  writes), the first turn's return and the manual hold -- and then expected the
+  expiry to happen after that handshake. On a loaded runner the deadline
+  expired first, so the session finished `EXPIRED` and the mode never reached
+  `MANUAL` ("Timed out waiting for control transition"). The expiry is a
+  *transition*, not a duration: `observe_invocation` gained a `clock` seam and
+  the test advances that clock after the manual hold exists, so the same
+  product path (`remaining <= 0` -> `TIMEOUT`/`EXPIRED`) runs deterministically.
+* `read_sessions` treated *any* read failure on a session's control/journal
+  evidence as "this session is not there" and dropped the row. Registration
+  publishes the metadata JSON before it creates those tables, so a reader
+  polling the list in that window saw an empty list -- the `IndexError` at the
+  double read in the predicate, and a UI that reported no sessions for a live
+  invocation. The listing now retries a busy evidence read (the module's
+  existing short-window idiom) and leaves the evidence fields unset on any
+  remaining failure, so a session already read is never hidden.
+
 ## 2. Decision
 
 1. **A rig wait fails only when the run stops recording durable progress.**
@@ -112,6 +135,19 @@ budget) or failed its own `flock` with `EAGAIN`.
    simultaneous grants while the reaper scans and asserts every granted lease
    stays visible, with no exception escaping a thread (it fails on the pre-fix
    code in every run and passes after).
+6. **A session already read is never hidden by its evidence, and the manual
+   deadline is driven.** `read_sessions` lists a session from its metadata and
+   log and then enriches it best-effort (`_enrich_session`): a busy evidence
+   read is retried, and any remaining failure leaves the evidence fields unset
+   instead of dropping the row, because registration publishes the metadata
+   before it creates the control/journal tables. `observe_invocation` gained a
+   keyword-only `clock` (default `time.monotonic`) for the original
+   invocation's deadline; the `[deadline]` case of
+   `test_revision_changes_or_expired_deadline_never_resume_automation` advances
+   that clock after the manual hold exists instead of giving a multi-step
+   handshake 0.4 s of wall clock. New test:
+   `test_a_session_stays_listed_while_its_evidence_tables_do_not_exist_yet`
+   (fails on the pre-fix listing, passes after).
 
 ## 3. Consequences
 
@@ -135,7 +171,9 @@ budget) or failed its own `flock` with `EAGAIN`.
   there as unchanged-code repeats. The memory-ledger race was additionally
   driven at 400 iterations of a two-holder/one-denied loop: 14 failures in the
   150 pre-fix iterations (`BlockingIOError` and budget under-count) and 0 in
-  400 post-fix iterations.
+  400 post-fix iterations. The session-list race was driven at 20 rounds of the
+  exact registration window (`data/so-h60/repro_session_list.py` outside the
+  tree): 20 empty listings before the fix and 0 after.
 
 ## 4. References
 
@@ -149,5 +187,7 @@ budget) or failed its own `flock` with `EAGAIN`.
   `tests/test_p3_plan_state.py`, `tests/test_benchmark_rig.py`,
   `scripts/gate_tools.py` (`_open_holder_lock`),
   `tests/test_gate_engine_execution.py`
-  (`test_concurrent_grants_are_never_reaped_as_dead`).
+  (`test_concurrent_grants_are_never_reaped_as_dead`),
+  `src/saberops/agent_sessions.py` (`_enrich_session`, `observe_invocation`'s
+  `clock`), `tests/test_session_control.py`.
 - `tests/conftest.py`, [docs/gate.md](../gate.md) "Test policies".

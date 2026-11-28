@@ -1,5 +1,5 @@
 {
-  "logic_lines": 183704,
+  "logic_lines": 183770,
   "suppression_comments": 377,
-  "reason": "H55/H56/H59 plus H60: rig waits fail on a durable-progress stall instead of elapsed host time (ADR-0117); the memory ledger creates each holder's lock file inside the ledger lock (ADR-0117)"
+  "reason": "H55/H56/H59 plus H60: rig waits fail on a durable-progress stall instead of elapsed host time; the memory ledger creates each holder's lock file inside the ledger lock; a session stays listed while its evidence tables are not created yet and the manual-control deadline is driven explicitly (ADR-0117)"
 }

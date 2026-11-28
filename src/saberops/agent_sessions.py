@@ -37,6 +37,11 @@ SESSIONS_MAX = 24
 #: manual-control failure.
 _COMPLETE_BUSY_ATTEMPTS = 4
 
+#: A read-only session listing retries its evidence reads across the same short
+#: SQLITE_BUSY windows; a busy or not-yet-created evidence store must never make
+#: a live session disappear from the list (H60).
+_EVIDENCE_BUSY_ATTEMPTS = 4
+
 
 def _complete_journal_with_retry(
     journal: SessionJournal, session_id: str, payload: dict[str, Any]
@@ -56,6 +61,62 @@ def owner_directory(root: Path, owner: str) -> Path:
     return root / hashlib.sha256(owner.encode()).hexdigest()
 
 
+def _read_session_evidence(root: Path, value: dict[str, Any]) -> None:
+    """Add the control and journal evidence fields to one listed session."""
+    controls = SessionControls(root).get(value["id"])
+    if controls:
+        value["control"] = SessionControls.public(controls)
+        value["control_mode"] = controls["mode"]
+        value["can_takeover"] = controls["mode"] == "ACTIVE" and bool(controls["native_id"])
+        if controls["mode"] in (
+            "MANUAL",
+            "REQUESTED",
+            "RESUMING",
+            "INTERRUPTED",
+            "UNKNOWN",
+        ):
+            value["state"] = controls["mode"]
+    journal = SessionJournal(root)
+    latest = journal.tail(value["id"], max_bytes=VIEW_MAX_BYTES)
+    if latest:
+        value["output"] = latest
+    value["completion"] = journal.view(value["id"], limit=1)["outcome"]
+    if value["completion"]:
+        value["state"] = value["completion"]["status"]
+        value["native_attach_ready"] = False
+        value["can_takeover"] = False
+        value["native_cli_reason"] = (
+            "This invocation has a recorded outcome. Read its final response and "
+            "check the run's gate and review results separately."
+        )
+        if not value.get("native_id"):
+            value["native_cli_reason"] += " The CLI did not report a resumable session."
+
+
+def _enrich_session(root: Path, value: dict[str, Any]) -> None:
+    """Add evidence to a session already read; never hide the session itself.
+
+    Registration publishes a session's metadata before it creates its control
+    and journal tables, and a concurrent writer can hold those databases for a
+    moment.  A busy read is retried (the same short-window idiom as
+    :func:`_complete_journal_with_retry`) and any remaining evidence failure
+    leaves the evidence fields unset.  The session stays listed either way: a
+    reader that has already seen it must not be told it does not exist (H60 --
+    the `IndexError` at tests/test_session_control.py:254).
+    """
+    for attempt in range(_EVIDENCE_BUSY_ATTEMPTS):
+        try:
+            _read_session_evidence(root, value)
+            return
+        except sqlite3.OperationalError as exc:
+            if not is_busy_error(exc) or attempt == _EVIDENCE_BUSY_ATTEMPTS - 1:
+                break
+            time.sleep(min(1.0, 0.05 * (2**attempt)))
+        except (OSError, sqlite3.Error):
+            break
+    value.setdefault("completion", None)
+
+
 def _write_json(path: Path, data: dict[str, Any]) -> None:
     temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
@@ -73,8 +134,16 @@ def observe_invocation(
     provider: str,
     association: str,
     allow_shared_runtime: bool = True,
+    clock: Callable[[], float] = time.monotonic,
 ) -> WorkerResult:
-    """Capture output and serialize manual turns before the caller proceeds."""
+    """Capture output and serialize manual turns before the caller proceeds.
+
+    ``clock`` is the monotonic source for the original invocation's deadline.
+    Production always uses :func:`time.monotonic`; a test that has to prove what
+    happens *after* the deadline supplies its own and advances it explicitly, so
+    the expiry is a driven transition instead of a race against a short
+    wall-clock handshake (H60).
+    """
     if root is None:
         return invoke(request)
     controls = SessionControls(root)
@@ -176,7 +245,7 @@ def observe_invocation(
     runtime = AgentSessionRuntime(folder, session_id, controls, journal, publish)
     size = 0
     streamed = False
-    started = time.monotonic()
+    started = clock()
     anchor = (
         (
             "read-only-scratch"
@@ -324,7 +393,7 @@ def observe_invocation(
             metadata["state"] = "MANUAL"
             _write_json(metadata_path, metadata)
             while True:
-                remaining = request.timeout_seconds - (time.monotonic() - started)
+                remaining = request.timeout_seconds - (clock() - started)
                 if remaining <= 0:
                     result = WorkerResult(
                         provider=provider,
@@ -483,7 +552,13 @@ def observe_invocation(
 
 
 def read_sessions(root: Path, owner: str) -> list[dict[str, Any]]:
-    """Read-only, bounded output. Restarted sessions never masquerade as active."""
+    """Read-only, bounded output. Restarted sessions never masquerade as active.
+
+    A session is listed as soon as its metadata and log are readable; the
+    durable control/journal evidence is added by :func:`_enrich_session`, which
+    cannot remove the row.  A metadata or log read that genuinely fails still
+    skips that row.
+    """
     folder = owner_directory(root, owner)
     if not folder.is_dir():
         return []
@@ -503,44 +578,21 @@ def read_sessions(root: Path, owner: str) -> list[dict[str, Any]]:
                 raw = log.read(VIEW_MAX_BYTES).decode("utf-8", errors="replace")
             value["output"] = raw
             value["view_truncated"] = length > VIEW_MAX_BYTES
+        except (OSError, ValueError, TypeError):
+            continue
+        try:
             if value.get("state") == "ACTIVE":
                 identity = ProcessIdentity.from_json(value.get("owner_identity"))
-                if probe_liveness(identity) == Liveness.DEAD:
+                live = probe_liveness(identity)
+                if live == Liveness.DEAD:
                     value["state"] = "INTERRUPTED"
-                elif probe_liveness(identity) == Liveness.UNKNOWN:
+                elif live == Liveness.UNKNOWN:
                     value["state"] = "UNKNOWN"
-            controls = SessionControls(root).get(value["id"])
-            if controls:
-                value["control"] = SessionControls.public(controls)
-                value["control_mode"] = controls["mode"]
-                value["can_takeover"] = controls["mode"] == "ACTIVE" and bool(controls["native_id"])
-                if controls["mode"] in (
-                    "MANUAL",
-                    "REQUESTED",
-                    "RESUMING",
-                    "INTERRUPTED",
-                    "UNKNOWN",
-                ):
-                    value["state"] = controls["mode"]
-            journal = SessionJournal(root)
-            latest = journal.tail(value["id"], max_bytes=VIEW_MAX_BYTES)
-            if latest:
-                value["output"] = latest
-            value["completion"] = journal.view(value["id"], limit=1)["outcome"]
-            if value["completion"]:
-                value["state"] = value["completion"]["status"]
-                value["native_attach_ready"] = False
-                value["can_takeover"] = False
-                value["native_cli_reason"] = (
-                    "This invocation has a recorded outcome. Read its final response and "
-                    "check the run's gate and review results separately."
-                )
-                if not value.get("native_id"):
-                    value["native_cli_reason"] += " The CLI did not report a resumable session."
-            value.pop("owner_identity", None)
-            sessions.append(value)
-        except (OSError, ValueError, TypeError, sqlite3.Error):
-            continue
+        except (OSError, ValueError, TypeError):
+            pass
+        _enrich_session(root, value)
+        value.pop("owner_identity", None)
+        sessions.append(value)
     return sessions
 
 

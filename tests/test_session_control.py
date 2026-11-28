@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -15,11 +16,12 @@ from typing import Any
 
 import pytest
 
-from saberops.agent_sessions import observe_invocation, read_sessions
+from saberops.agent_sessions import observe_invocation, owner_directory, read_sessions
 from saberops.models import AttemptStatus, WorkerInterruptionReason, WorkerRequest, WorkerResult
 from saberops.ownership import ProcessIdentity
 from saberops.process import ProcessResult, run_process
 from saberops.session_control import ControlConflict, SessionControls
+from saberops.session_journal import SessionJournal
 from saberops.workers import ClaudeCodeAdapter, CodexAdapter, OpenCodeAdapter
 
 # Contention flakes pass when run serially.
@@ -31,11 +33,17 @@ def live_identity() -> str:
     return json.dumps(identity.to_dict())
 
 
-def wait_for(predicate: Any) -> None:
+def wait_for(predicate: Any) -> Any:
+    """Poll until *predicate* is truthy and return its value.
+
+    Returns the observed value so a caller that must use the row it waited for
+    reads it once: re-reading it after the wait was a race of its own (H60).
+    """
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
-        if predicate():
-            return
+        value = predicate()
+        if value:
+            return value
         time.sleep(0.01)
     raise AssertionError("Timed out waiting for control transition")
 
@@ -234,6 +242,15 @@ def test_revision_changes_or_expired_deadline_never_resume_automation(
         wait_for(req.control_interrupt)
         return result(interrupted=True)
 
+    # The deadline case must not race its own 0.4 s handshake.  Its clock is
+    # supplied here and advanced after the manual hold is established, so the
+    # expiry is a driven transition: the same product path (remaining <= 0 ->
+    # TIMEOUT/EXPIRED) runs whenever the host happens to be slow (H60).
+    driven = {"now": time.monotonic()}
+    run_clock: dict[str, Any] = (
+        {"clock": lambda: driven["now"]} if change == "deadline" else {}
+    )
+
     thread = threading.Thread(
         target=lambda: returned.append(
             observe_invocation(
@@ -246,16 +263,27 @@ def test_revision_changes_or_expired_deadline_never_resume_automation(
                 role="worker",
                 provider="codex",
                 association="a",
+                **run_clock,
             )
         )
     )
     thread.start()
-    wait_for(
-        lambda: read_sessions(root, "run") and read_sessions(root, "run")[0].get("can_takeover")
+    session = wait_for(
+        lambda: next(
+            (
+                row
+                for row in read_sessions(root, "run")
+                if row.get("can_takeover")
+            ),
+            None,
+        )
     )
-    sid = read_sessions(root, "run")[0]["id"]
+    sid = session["id"]
     controls.takeover(sid, chat_path=chat_path, chat_id=chat)
     wait_for(lambda: controls.mode(sid) == "MANUAL")
+    if change == "deadline":
+        # The original invocation's deadline has now passed under manual control.
+        driven["now"] += 10.0
     if change == "branch":
         git(repo, "checkout", "-b", "different")
     elif change == "commit":
@@ -277,6 +305,49 @@ def test_revision_changes_or_expired_deadline_never_resume_automation(
     assert returned[0].status == (
         AttemptStatus.TIMEOUT if change == "deadline" else AttemptStatus.FAILED
     )
+
+
+def test_a_session_stays_listed_while_its_evidence_tables_do_not_exist_yet(
+    tmp_path: Path,
+) -> None:
+    """Covers: registration publishes metadata before it creates the evidence.
+
+    H60: a reader that polls the session list during that window must keep
+    seeing the session it has already read.  Dropping the row made the caller's
+    follow-up lookup raise `IndexError` (tests/test_session_control.py:254) and
+    made the UI report "no sessions" for a live invocation.
+    """
+    root = tmp_path / "sessions"
+    folder = owner_directory(root, "run")
+    folder.mkdir(parents=True, exist_ok=True)
+    sid = "a" * 32
+    (folder / f"{sid}.log").write_text("", encoding="utf-8")
+    (folder / f"{sid}.json").write_text(
+        json.dumps(
+            {
+                "id": sid,
+                "role": "worker",
+                "association": "a",
+                "provider": "codex",
+                "native_provider": "codex",
+                "model": "m",
+                "state": "ACTIVE",
+                "created": 1.0,
+                "control_available": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    # The evidence database exists but its schema has not been created yet:
+    # exactly what `observe_invocation` looks like between publishing the
+    # metadata and `journal.register()`.
+    sqlite3.connect(SessionJournal(root).path).close()
+
+    rows = read_sessions(root, "run")
+
+    assert [row["id"] for row in rows] == [sid]
+    assert rows[0]["completion"] is None
+    assert rows[0].get("can_takeover") in (None, False)
 
 
 def test_dead_owner_cannot_control_or_resume_and_get_does_not_mutate(tmp_path: Path) -> None:
