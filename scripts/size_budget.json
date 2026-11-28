@@ -1,5 +1,5 @@
 {
-  "logic_lines": 183619,
+  "logic_lines": 183622,
   "suppression_comments": 377,
-  "reason": "H59: a refreshed identical change keeps its review, on top of H55/H56 (ADR-0116)"
+  "reason": "H59: carried-review projection fields in the H24 golden test, on top of H55/H56 (ADR-0116)"
 }

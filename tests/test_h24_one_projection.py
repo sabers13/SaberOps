@@ -251,6 +251,7 @@ def test_kept_views_state_the_same_facts(tmp_path: Path) -> None:
     assert review["assessed_commit"] == _CANDIDATE
     assert review["assessed_current_candidate"] is True
     assert review["summary_excerpt"] == "looks right"
+    assert review["carried"] is False
 
     # catch_up reads exactly these facts, not its own copies.
     assert _catch_up_check(report, _CANDIDATE) == {
@@ -273,6 +274,8 @@ def test_kept_views_state_the_same_facts(tmp_path: Path) -> None:
         "model": "reviewer",
         "created_at": _COMPLETED,
         "excerpt": "looks right",
+        "carried": False,
+        "carried_from_review_id": None,
     }
     switch = _catch_up_switch(report)
     assert switch is not None
