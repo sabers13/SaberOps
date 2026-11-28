@@ -1,5 +1,5 @@
 {
-  "logic_lines": 183622,
+  "logic_lines": 183651,
   "suppression_comments": 377,
-  "reason": "H59: carried-review projection fields in the H24 golden test, on top of H55/H56 (ADR-0116)"
+  "reason": "H55/H56/H59 plus H60: rig waits fail on a durable-progress stall instead of elapsed host time (ADR-0117); the memory ledger creates each holder's lock file inside the ledger lock (ADR-0117)"
 }

@@ -287,6 +287,17 @@ are ignored. The initial file is empty. Only owner-approved entries belong there
 A serially passing unquarantined flake still fails the full gate and is listed in
 `flaky.txt` and the reason. Do not auto-add flakes or weaken tests to make a gate pass.
 
+The lifecycle rig's waits are stall detectors, not host-speed budgets
+(ADR-0117). `RigEnvironment.wait_for_run` fails only when the run stops
+recording durable progress (a new event, a status change or a wake byte) for
+`RIG_STALL_SECONDS` and cancels the run before raising; success-path rig
+helpers carry no test-only per-phase deadlines, so the product's own worker,
+gate and review bounds apply. The ten-task benchmark loop samples the whole
+table's durable progress and fails only on a stall. A host that is stopped
+longer than the stall window (the gate's pressure freeze) is the gate budget's
+boundary, not a test's, and stays visible as `freezes`/`rerun_count` in the
+gate history.
+
 ## Test hygiene report
 
 After a full-gate PASS and a map rebuild, run the read-only

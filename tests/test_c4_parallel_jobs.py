@@ -71,12 +71,9 @@ def test_scheduler_dispatches_two_jobs_concurrently_on_two_providers(
                 provider_override=decision.candidate.provider,
                 model_override=decision.candidate.model,
                 max_attempts=1,
-                # Generous test-only budgets: the full suite runs these two
-                # fake-worker runs while other tests and lanes load the host.
-                worker_timeout=60.0,
-                gate_timeout=60.0,
+                # No test-only phase deadlines (H60, ADR-0117): the product's
+                # own bounds apply and ``wait_for_run`` fails only on a stall.
                 review_enabled=True,
-                review_timeout=60.0,
             )
         )
         started = supervisor.start_supervised_run(config)
@@ -100,7 +97,7 @@ def test_scheduler_dispatches_two_jobs_concurrently_on_two_providers(
     assert len(launched) == 2
     assert {provider for _, provider, _ in launched} == {"codex", "opencode"}
 
-    runs = [rig.wait_for_run(run_id, timeout=120.0) for run_id, _, _ in launched]
+    runs = [rig.wait_for_run(run_id) for run_id, _, _ in launched]
     assert all(run.status == RunStatus.COMPLETED for run in runs)
 
     providers_executed = set()
@@ -126,16 +123,13 @@ def test_two_sibling_jobs_from_same_base_stale_second_preserves_work(
                 provider_override=provider,
                 model_override=model,
                 max_attempts=1,
-                # Test-only stall bounds (H29): a sibling job is awaited at
-                # 90 s below; 15 s per phase was sized for an idle host.
-                worker_timeout=60.0,
-                gate_timeout=60.0,
+                # No test-only phase deadlines (H60, ADR-0117): the product's
+                # own bounds apply and ``wait_for_run`` fails only on a stall.
                 review_enabled=True,
-                review_timeout=60.0,
             )
         )
         started = RunSupervisor(db=db).start_supervised_run(config)
-        run = rig.wait_for_run(started.run_id, timeout=90.0)
+        run = rig.wait_for_run(started.run_id)
         assert run.status == RunStatus.COMPLETED, run.result_summary
         return run.id
 

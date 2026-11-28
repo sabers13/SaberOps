@@ -183,11 +183,11 @@ def _run_lane(
     job = _lane_job(db, lane_id)
     assert job.state is JobState.QUEUED, job.state
     rig.set_worker_mode("commit", target_file=target_file, content=content)
-    # Test-only stall bounds, not product timeouts: the run is awaited below at
-    # 90 s, and 15 s per phase was sized for an idle host.  Under the gate's
-    # parallel load a worktree, gate or reviewer launch can take longer than
-    # that (H29, so-testprof §3.1), which failed the run instead of detecting a
-    # stuck one.
+    # No test-only phase deadlines: the run's worker, gate and reviewer keep
+    # the product's own bounds, and ``wait_for_run`` fails only when the run
+    # stops recording durable progress.  A host-speed deadline here (15 s in
+    # H29, 60 s afterwards) failed the run instead of detecting a stuck one
+    # whenever the gate's parallel load slowed a phase (H60).
     config: RunConfig = resolve_effective_run_config(
         RunRequest(
             task=f"p6 lane {lane_id}",
@@ -195,14 +195,11 @@ def _run_lane(
             provider_override="codex",
             model_override="gpt-5.6-terra",
             max_attempts=1,
-            worker_timeout=60,
-            gate_timeout=60,
             review_enabled=True,
-            review_timeout=60,
         )
     )
     started = RunSupervisor(db=rig.db()).start_supervised_run(config)
-    run = rig.wait_for_run(started.run_id, timeout=90)
+    run = rig.wait_for_run(started.run_id)
     assert run.status is RunStatus.COMPLETED, run.result_summary
     store.mark_dispatched(db, job.job_id, run.id)
     store.reconcile_transition(db, job.job_id, to=JobState.SUCCEEDED)

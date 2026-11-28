@@ -16,6 +16,7 @@ import stat
 import subprocess
 import sys
 import time
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -56,6 +57,15 @@ from saberops.routing_config import (
 from saberops.service import OrchestratorService
 
 FAKE_CLI_SCRIPT = Path(__file__).resolve().parent / "fixtures" / "fake_worker_cli.py"
+
+#: How long a rig wait tolerates *no durable progress at all* before it treats
+#: the engine as stuck.  This is a stall detector, never a host-speed budget:
+#: every rig wait resets it whenever the run records a new event, status or
+#: wake byte, so a busy or memory-pressured host can never turn a healthy run
+#: into a failure (H60; the lesson of ADR-0092's 10-15 s phase budgets, which
+#: multiplied host load by a fixed wall-clock window).
+RIG_STALL_SECONDS: float = 90.0
+
 
 WORKER_CANDIDATE_CODEX = "codex/gpt-5.6-terra"
 WORKER_CANDIDATE_OPENCODE = "opencode/opencode-go/deepseek-v4-flash"
@@ -293,28 +303,66 @@ class RigEnvironment:
             check=False,
         )
 
-    def wait_for_run(self, run_id: str, *, timeout: float = 30.0) -> Run:
-        """Wait on the run's durable wake channel until it reaches a terminal status."""
+    def wait_for_run(
+        self,
+        run_id: str,
+        *,
+        timeout: float = RIG_STALL_SECONDS,
+        cancel_on_stall: bool = True,
+    ) -> Run:
+        """Wait on the run's durable wake channel until it is terminal.
+
+        ``timeout`` is a *stall* bound, not a host-speed budget: it is the
+        longest the run may go without any durable progress (a new event, a
+        new status, a wake byte).  A run that keeps recording progress is never
+        failed for taking long on a loaded host --- which is what the previous
+        total-elapsed deadline did, and what made the P6, lifecycle and
+        benchmark rigs flaky under the gate's parallel load (H60).  The DB
+        remains authoritative for the terminal status; the wake byte only says
+        "look at the durable log again" and is the coarse fallback for an event
+        written before this subscription existed.
+
+        A genuine stall cancels the run before raising, so a stuck execution
+        owner is not left running after the test has already failed.
+        """
         from saberops.wake import RunWakeSubscription
 
-        deadline = time.monotonic() + timeout
         db = self.db()
+        last_progress = time.monotonic()
+        last_status: RunStatus | None = None
+        last_event_id = 0
         with RunWakeSubscription(db.db_path, run_id) as wake:
             while True:
                 run = db.get_run(run_id)
                 if run is not None and run.status in TERMINAL_RUN_STATUSES:
                     return run
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
+                status = run.status if run is not None else None
+                if status is not last_status:
+                    last_status = status
+                    last_progress = time.monotonic()
+                events = db.get_events(run_id, after_id=last_event_id, limit=100)
+                if events:
+                    last_event_id = events[-1].id
+                    last_progress = time.monotonic()
+                quiet = time.monotonic() - last_progress
+                if quiet >= timeout:
                     break
-                # A wake byte means "look at the durable log again"; the DB
-                # remains authoritative.  The bounded wait is the coarse
-                # fallback for an event written before the subscription.
-                wake.wait(min(0.5, remaining))
+                # A wake byte means a durable event landed; reset the stall
+                # clock even when the row has not been read yet.
+                if wake.wait(min(0.5, timeout - quiet)):
+                    last_progress = time.monotonic()
         run = db.get_run(run_id)
         status_str = run.status.value if run is not None else "missing"
+        if cancel_on_stall:
+            with suppress(Exception):
+                from saberops.supervisor import RunSupervisor
+
+                RunSupervisor(db=db).cancel(run_id)
+            run = db.get_run(run_id) or run
+            status_str = run.status.value if run is not None else "missing"
         raise TimeoutError(
-            f"Run {run_id} did not terminate within {timeout}s (status={status_str})"
+            f"Run {run_id} made no durable progress for {timeout}s "
+            f"(status={status_str}, last_event_id={last_event_id})"
         )
 
 

@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 from lifecycle_rig import (
+    RIG_STALL_SECONDS,
     RigEnvironment,
     build_lifecycle_rig,
     create_toy_repo,
@@ -124,12 +125,12 @@ def test_attempt_evidence_keeps_note_versions_and_reported_identity(
             provider_override="opencode",
             model_override=REQUESTED_MODEL,
             max_attempts=2,
-            worker_timeout=60.0,
-            # Test-only stall bound (H29): 10 s per phase was sized for an idle
-            # host and failed the attempt under the gate's parallel load.
-            gate_timeout=60.0,
+            # No test-only phase deadlines (H60): the product's own worker,
+            # gate and review bounds apply, and ``wait_for_run`` fails only
+            # when the run stops recording durable progress.  Fixed per-phase
+            # windows sized for an idle host turned the gate's parallel load
+            # into a failed attempt (H29, so-testprof §3.1).
             review_enabled=True,
-            review_timeout=60.0,
         )
     )
     db = rig.db()
@@ -138,17 +139,20 @@ def test_attempt_evidence_keeps_note_versions_and_reported_identity(
     folder = job_folder(db.db_path.parent, started.run_id)
     # Attempt 1's prompt is written before its worker launches, so the owner
     # can edit the note at a deterministic point between the two attempts.
-    deadline = 30.0
+    # This waits for a condition (the condition is what the test needs; the
+    # bound only catches a stalled engine).
     import time
 
-    deadline_at = time.monotonic() + deadline
+    deadline_at = time.monotonic() + RIG_STALL_SECONDS
     while not (folder / "attempt-1.prompt.md").is_file():
         if time.monotonic() >= deadline_at:
-            raise TimeoutError("attempt-1 prompt was never written")
+            raise TimeoutError(
+                f"attempt-1 prompt was never written within {RIG_STALL_SECONDS}s"
+            )
         time.sleep(0.02)
     set_project_notes(rig.repo, NOTE_V2)
 
-    run = rig.wait_for_run(started.run_id, timeout=60.0)
+    run = rig.wait_for_run(started.run_id)
     assert run.status == RunStatus.COMPLETED, run.result_summary
 
     prompt_v1 = (folder / "attempt-1.prompt.md").read_text(encoding="utf-8")

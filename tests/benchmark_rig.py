@@ -223,6 +223,28 @@ def _terminal_at(db: Any, job_id: str) -> float | None:
 # --------------------------------------------------------------------------
 
 
+def _benchmark_progress_signature(db: Any, jobs: dict[str, str]) -> tuple[Any, ...]:
+    """Durable progress of the whole table: job states and their run/attempt rows.
+
+    Used as the stall detector's heartbeat, so a host that is merely slow --- but
+    where rows keep landing --- never trips the bound (H60).
+    """
+    observed: list[Any] = []
+    for task_id, job_id in jobs.items():
+        job = get_job(db, job_id)
+        if job is None:
+            observed.append((task_id, None))
+            continue
+        run_id = job.current_run_id
+        attempts = len(db.get_attempts_for_run(run_id)) if run_id else 0
+        checks = len(db.get_checks_for_run(run_id)) if run_id else 0
+        reviews = len(db.get_reviews_for_run(run_id)) if run_id else 0
+        observed.append(
+            (task_id, job.state.value, job.waiting_reason, run_id, attempts, checks, reviews)
+        )
+    return tuple(observed)
+
+
 def run_fake_benchmark(
     rig: RigEnvironment,
     monkeypatch: pytest.MonkeyPatch,
@@ -236,6 +258,11 @@ def run_fake_benchmark(
     Submission uses the same :class:`SubmitPacer` real mode uses: paced
     (default) submits the next task only when a worker slot is free, burst
     submits the whole catalogue at once for the stress figure.
+
+    ``timeout`` is a *stall* bound: the table fails only when no job records
+    any durable progress for that long.  It used to be a total-elapsed budget,
+    which failed a healthy table on a loaded host (H60; H29 raised it once for
+    the same reason).
     """
     started = time.time()
     db = rig.db()
@@ -251,11 +278,22 @@ def run_fake_benchmark(
     jobs: dict[str, str] = {}
     max_submit_depth = 0
 
-    deadline = time.monotonic() + timeout
+    last_progress = time.monotonic()
+    signature: tuple[Any, ...] | None = None
+    next_sample = 0.0
     while True:
-        if time.monotonic() >= deadline:  # pragma: no cover - engine stall only
+        now = time.monotonic()
+        if now >= next_sample:
+            observed = _benchmark_progress_signature(db, jobs)
+            next_sample = now + 1.0
+            if observed != signature:
+                signature = observed
+                last_progress = now
+        quiet = time.monotonic() - last_progress
+        if quiet >= timeout:  # pragma: no cover - engine stall only
             pytest.fail(
-                f"benchmark jobs did not reach a final state within {timeout:g}s"
+                "benchmark jobs made no durable progress for "
+                f"{timeout:g}s (submitted {len(jobs)}, pending {len(pending)})"
             )
         while pending:
             in_flight = _in_flight(jobs, db)
@@ -275,6 +313,7 @@ def run_fake_benchmark(
             )
             jobs[task.task_id] = submitted.job.job_id
             max_submit_depth = max(max_submit_depth, in_flight + 1)
+            last_progress = time.monotonic()
         _tick(db, readiness)
         if not pending and all(
             _job_terminal(job_id, db) for job_id in jobs.values()

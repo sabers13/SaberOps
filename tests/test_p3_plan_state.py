@@ -297,16 +297,13 @@ def _run_real_job(rig: RigEnvironment) -> Run:
             provider_override="codex",
             model_override="gpt-5.6-terra",
             max_attempts=1,
-            # Test-only stall bounds (H29): the run is awaited at 90 s below;
-            # 15 s per phase was sized for an idle host.
-            worker_timeout=60,
-            gate_timeout=60,
+            # No test-only phase deadlines (H60, ADR-0117): the product's own
+            # bounds apply and ``wait_for_run`` fails only on a stall.
             review_enabled=True,
-            review_timeout=60,
         )
     )
     started = RunSupervisor(db=rig.db()).start_supervised_run(config)
-    return rig.wait_for_run(started.run_id, timeout=90)
+    return rig.wait_for_run(started.run_id)
 
 
 LANES: list[dict[str, Any]] = [

@@ -1,6 +1,7 @@
 # ADR-0092: The test suite admits without the host guard and keeps one isolation fixture
 
-- **Status:** Accepted. Implemented in phase 1.1 lane H29.
+- **Status:** Accepted. Implemented in phase 1.1 lane H29. Decision 2 is
+  superseded in part by [ADR-0117](0117-rig-waits-detect-stalls-by-progress.md).
 - **Date:** 2026-11-24
 - **Decider:** Saber (owner): the 2026-11-22 answer ("do your suggestion and
   maximise the deletion ... add all of this to the new phase 1.1 plan") and the

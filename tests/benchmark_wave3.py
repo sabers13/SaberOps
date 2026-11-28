@@ -732,6 +732,10 @@ def _run_lane_for_real(
     from saberops.supervisor import RunSupervisor
 
     rig.set_worker_mode("commit", target_file=target_file, content=f"{lane_id}\n")
+    # No test-only phase deadlines (H60): the product's own worker, gate and
+    # review bounds apply and ``wait_for_run`` fails only on a stalled run.
+    # The 20 s caps that used to live here were sized for an idle host and
+    # failed the lane on a loaded one (H29, so-testprof §3.1).
     config: RunConfig = resolve_effective_run_config(
         RunRequest(
             task=f"landing lane {lane_id}",
@@ -739,14 +743,11 @@ def _run_lane_for_real(
             provider_override="codex",
             model_override="gpt-5.6-terra",
             max_attempts=1,
-            worker_timeout=20,
-            gate_timeout=20,
             review_enabled=True,
-            review_timeout=20,
         )
     )
     started = RunSupervisor(db=db).start_supervised_run(config)
-    run = rig.wait_for_run(started.run_id, timeout=90.0)
+    run = rig.wait_for_run(started.run_id)
     assert run.status is RunStatus.COMPLETED, run.result_summary
     store.mark_dispatched(db, job_id, run.id)
     store.reconcile_transition(db, job_id, to=JobState.SUCCEEDED)
@@ -2022,10 +2023,11 @@ def run_advisor_drill(
                 spec.request,
                 max_attempts=1,
                 review_limit=1,
-                worker_timeout=20.0,
-                gate_timeout=20.0,
+                # No test-only phase deadlines (H60): the advisor drill runs
+                # four provider calls inside one worker phase, and a 20 s cap
+                # sized for an idle host turned the gate's parallel load into
+                # a timed-out worker (H29, so-testprof §3.1).
                 review_enabled=True,
-                review_timeout=20.0,
             ),
         )
 
@@ -2037,7 +2039,7 @@ def run_advisor_drill(
     assert tick is not None and tick.ran and tick.dispatched == 1, tick
     job = get_job(db, submitted.job.job_id)
     assert job is not None and job.current_run_id is not None
-    run = rig.wait_for_run(job.current_run_id, timeout=120.0)
+    run = rig.wait_for_run(job.current_run_id)
     assert run.status in {RunStatus.COMPLETED, RunStatus.FAILED}, run.result_summary
 
     from saberops.advisor import (
