@@ -382,7 +382,10 @@ narrow that ceiling (ADR-0082). `propose_mode_change` raises an owner question
 and **never flips the mode**; only the owner sets it with `orch mode set`, the
 Questions page, a typed `/saberops-away <duration>` command where the CLI's
 owner-prompt hook is installed, or the terminal
-`orch mode request` / `orch mode confirm <code>` pair (ADR-0090). `tighten_mode`
+`orch mode request` / `orch mode confirm <code>` pair (ADR-0090). Both the
+typed command and `orch mode set|request away --until` accept the short
+duration form (`30m`, `2h`, `1d`), which the engine normalizes to an absolute
+UTC end time; an ISO-8601 timestamp with a timezone works too. `tighten_mode`
 may switch to `ask-me` directly: it only removes permission, so the planner can
 always make the engine more careful, never less.
 

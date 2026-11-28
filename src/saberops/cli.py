@@ -1768,7 +1768,10 @@ def build_parser() -> argparse.ArgumentParser:
     mode_set.add_argument(
         "--until",
         default=None,
-        help="Optional ISO-8601 end time with timezone; away only.",
+        help=(
+            "Optional ISO-8601 end time with timezone or a duration such as "
+            "30m, 2h or 1d; away only."
+        ),
     )
     mode_set.add_argument(
         "--max-jobs",
@@ -1804,7 +1807,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Exact owner mode id: " + ", ".join(m.value for m in OWNER_MODE_ORDER) + ".",
     )
     mode_request.add_argument(
-        "--until", default=None, help="Optional ISO-8601 end time with timezone; away only."
+        "--until",
+        default=None,
+        help=(
+            "Optional ISO-8601 end time with timezone or a duration such as "
+            "30m, 2h or 1d; away only."
+        ),
     )
     mode_request.add_argument(
         "--max-jobs", dest="max_jobs", type=int, default=None,
@@ -4541,7 +4549,13 @@ def handle_status(args: argparse.Namespace) -> int:
         print(
             f"Worker Health    : {supervision.health_state.value} ({supervision.health_reason or 'UNKNOWN'})"
         )
-        if supervision.manager_state.value == "ATTENTION_REQUIRED":
+        if (
+            supervision.manager_state.value == "ATTENTION_REQUIRED"
+            # A terminal run has already produced its outcome; an older stall
+            # projection on its supervision row must not keep asking the owner
+            # to review it (the job owns any continuation).
+            and run.status not in TERMINAL_RUN_STATUSES
+        ):
             print("Needs attention : yes — this run needs owner review")
 
     attempts = service.db.get_attempts_for_run(run.id)
@@ -6380,7 +6394,7 @@ def _away_policy_warning() -> tuple[str, str | None]:
 
 
 def handle_mode_set(args: argparse.Namespace) -> int:
-    """Handle `orch mode set <mode> [--until ISO-8601]`."""
+    """Handle `orch mode set <mode> [--until ISO-8601|DURATION]`."""
     try:
         mode = parse_owner_mode(args.mode)
         path = set_owner_mode(
@@ -6406,7 +6420,7 @@ def handle_mode_set(args: argparse.Namespace) -> int:
     if getattr(args, "json", False):
         payload: dict[str, Any] = {
             "mode": mode.value,
-            "until": args.until,
+            "until": saved.until,
             "max_jobs": args.max_jobs,
             "config_path": str(path),
             "note": "the selected mode applies its permission ceiling",
@@ -6418,7 +6432,7 @@ def handle_mode_set(args: argparse.Namespace) -> int:
                 payload["away_policy_command"] = AWAY_POLICY_COMMAND
         print(json.dumps(payload, indent=2))
         return 0
-    until = f" until {args.until}" if args.until else ""
+    until = f" until {saved.until}" if saved.until else ""
     if args.max_jobs:
         until += f", up to {args.max_jobs} job(s)"
     print(f"Owner mode set to '{mode.value}'{until} at {path}")
@@ -8005,7 +8019,12 @@ def handle_scheduler_status(args: argparse.Namespace) -> int:
     if getattr(args, "json", False):
         print(json.dumps(payload, indent=2, sort_keys=True))
         return 0
-    state = "running" if status["running"] else "not running"
+    if status["running"]:
+        state = "running"
+    elif status.get("starting"):
+        state = "starting (the helper holds its startup lock; no lease yet)"
+    else:
+        state = "not running"
     print(f"Scheduler  : {state}")
     last_tick = status.get("last_tick_at")
     outcome = status.get("last_outcome")

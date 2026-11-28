@@ -402,6 +402,41 @@ def test_set_until_requires_away_and_a_timezone(isolated: Path) -> None:
     assert normalize_until("2999-01-01T00:00:00+02:00") == "2998-12-31T22:00:00Z"
 
 
+def test_set_until_accepts_the_documented_duration_form(
+    isolated: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """N15: `--until 30m` works exactly like the typed `/saberops-away 30m`."""
+    now = datetime(2026, 11, 28, 12, 0, tzinfo=UTC)
+    assert normalize_until("30m", now=now) == "2026-11-28T12:30:00Z"
+    assert normalize_until("2h", now=now) == "2026-11-28T14:00:00Z"
+    assert normalize_until("1d", now=now) == "2026-11-29T12:00:00Z"
+    with pytest.raises(OwnerModeError, match="between"):
+        normalize_until("0m", now=now)
+    with pytest.raises(OwnerModeError, match="between"):
+        normalize_until("31d", now=now)
+    with pytest.raises(OwnerModeError, match="duration"):
+        normalize_until("soon")
+
+    # The CLI normalizes a duration before it is persisted and reported.
+    before = datetime.now(UTC)
+    assert main(["mode", "set", "away", "--until", "30m", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    stored_until = datetime.fromisoformat(payload["until"].replace("Z", "+00:00"))
+    assert stored_until > before
+    assert payload["until"].endswith("Z")
+    assert load_owner_mode_settings().until == payload["until"]
+
+    # A persisted document must carry the normalized absolute timestamp: a
+    # relative duration would silently move every time the store is read.
+    path = get_owner_mode_path()
+    path.write_text(
+        json.dumps({"version": 2, "mode": "away", "until": "30m"}),
+        encoding="utf-8",
+    )
+    with pytest.raises(OwnerModeError, match="duration"):
+        load_owner_mode_settings()
+
+
 def test_clear_removes_the_document(isolated: Path) -> None:
     set_owner_mode("away", max_jobs=10)
     assert clear_owner_mode() == get_owner_mode_path()

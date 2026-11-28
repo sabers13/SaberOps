@@ -1231,6 +1231,22 @@ def _anchor_verified_ref(
     return (ref, index)
 
 
+def _settle_supervision_after_preemption(db: Any, run_id: str) -> None:
+    """Drop a stale owner-attention mark once the run is terminal.
+
+    A quota/stall projection may have raised attention before the park was
+    decided.  The preempted run is terminal and its job owns the continuation,
+    so a later ``orch status`` must not keep asking the owner to review it.
+    """
+    settle = getattr(db, "settle_supervision_terminal", None)
+    if not callable(settle):
+        return
+    try:
+        settle(run_id, reason="run preempted; its job owns the continuation")
+    except Exception:
+        pass
+
+
 def _terminalize_preempted(
     db: Any,
     *,
@@ -1282,6 +1298,7 @@ def _terminalize_preempted(
             return (False, False, "fenced_terminalize_failed")
         if receipt is None:
             return (False, False, "fenced_terminalize_refused")
+        _settle_supervision_after_preemption(db, run_id)
         return (True, True, "transitioned")
     if require_fenced:
         # A crash-recovery pass must never fall back to the unfenced writer:
@@ -1296,6 +1313,7 @@ def _terminalize_preempted(
         )
     except Exception:
         return (False, False, "update_failed")
+    _settle_supervision_after_preemption(db, run_id)
     return (True, True, "transitioned")
 
 

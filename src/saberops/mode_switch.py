@@ -33,7 +33,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import re
 import secrets
 import shlex
 from collections.abc import Mapping
@@ -50,6 +49,7 @@ from saberops.owner_mode import (
     load_owner_mode_settings,
     mode_view,
     normalize_until,
+    parse_away_duration,
     parse_owner_mode,
     set_owner_mode,
 )
@@ -89,11 +89,6 @@ COMMAND_PREFIX: Final[str] = "/saberops-"
 _AWAY_COMMAND: Final[str] = "/saberops-away"
 _CRITICAL_ONLY_COMMAND: Final[str] = "/saberops-critical-only"
 _ASK_ME_COMMAND: Final[str] = "/saberops-ask-me"
-
-_DURATION_RE: Final[re.Pattern[str]] = re.compile(r"^(\d{1,5})([mhd])$")
-_UNIT_KEYWORD: Final[dict[str, str]] = {"m": "minutes", "h": "hours", "d": "days"}
-_MIN_DURATION: Final[timedelta] = timedelta(minutes=1)
-_MAX_DURATION: Final[timedelta] = timedelta(days=30)
 
 CONFIRMATION_CODE_LENGTH: Final[int] = 6
 #: Unambiguous characters: no 0/O or 1/I to mistype from a terminal.
@@ -199,16 +194,10 @@ def _instant(value: datetime) -> str:
 
 
 def _parse_duration(token: str, *, now: datetime) -> str:
-    match = _DURATION_RE.match(token)
-    if match is None:
-        raise ModeSwitchError(
-            "the away duration must look like `30m`, `2h` or `1d`"
-        )
-    amount = int(match.group(1))
-    delta = timedelta(**{_UNIT_KEYWORD[match.group(2)]: amount})
-    if delta < _MIN_DURATION or delta > _MAX_DURATION:
-        raise ModeSwitchError("the away duration must be between 1 minute and 30 days")
-    return _instant(now + delta)
+    try:
+        return parse_away_duration(token, now=now)
+    except OwnerModeError as exc:
+        raise ModeSwitchError(str(exc)) from exc
 
 
 def _parse_job_budget(token: str) -> int:

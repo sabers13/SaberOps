@@ -105,6 +105,38 @@ def test_submit_get_list_json_shapes(
     assert [j["job_id"] for j in listed["jobs"]] == [job_id]
 
 
+def test_job_get_reports_review_focus_at_the_top_level(
+    isolated: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """N16: a consumer reading the job payload sees the planner's focus."""
+    from saberops.jobs.models import JobRequirements
+    from saberops.jobs.service import submit_job
+
+    repo = _git_repo(isolated / "repo")
+    db = Database(_db_path(isolated))
+    job = submit_job(
+        db,
+        repo=repo,
+        goal="focused work",
+        requirements=JobRequirements(review_focus="check the retry loop"),
+    ).job
+
+    code, out, _ = _cli(
+        "job", "get", job.job_id, "--db", _db_path(isolated), "--json", capsys=capsys
+    )
+    assert code == 0
+    fetched = json.loads(out)
+    assert fetched["requirements"]["review_focus"] == "check the retry loop"
+    assert fetched["review_focus"] == fetched["requirements"]["review_focus"]
+
+    code, out, _ = _cli(
+        "job", "list", "--db", _db_path(isolated), "--json", capsys=capsys
+    )
+    assert code == 0
+    listed = json.loads(out)["jobs"][0]
+    assert listed["review_focus"] == "check the retry loop"
+
+
 def test_submit_human_and_list_human(
     isolated: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

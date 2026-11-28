@@ -61,6 +61,40 @@ class CodexRunner(FakeRunner):
         return subprocess.CompletedProcess(list(argv), self.returncode, self.stdout, "")
 
 
+class AntigravityRunner(FakeRunner):
+    """A fake ``agy`` that writes the private MCP registry Antigravity owns."""
+
+    def __init__(self, home: Path, *, extra_server: bool = False) -> None:
+        super().__init__()
+        self.home = home
+        self.extra_server = extra_server
+        self.config = home / ".gemini" / "config" / "mcp_servers.json"
+
+    def __call__(self, argv: Sequence[str], cwd: Path | None) -> subprocess.CompletedProcess[str]:
+        self.calls.append((list(argv), cwd))
+        if list(argv[:3]) == ["agy", "mcp", "add"]:
+            try:
+                servers = json.loads(self.config.read_text(encoding="utf-8")).get(
+                    "mcpServers", {}
+                )
+            except (OSError, ValueError):
+                servers = {}
+            servers["saberops"] = {"command": "/opt/orch", "args": ["mcp", "serve"]}
+            self.config.write_text(json.dumps({"mcpServers": servers}))
+        elif list(argv[:3]) == ["agy", "mcp", "remove"]:
+            try:
+                servers = json.loads(self.config.read_text(encoding="utf-8")).get(
+                    "mcpServers", {}
+                )
+            except (OSError, ValueError):
+                servers = {}
+            servers.pop("saberops", None)
+            if self.extra_server:
+                servers["other"] = {"command": "/opt/other"}
+            self.config.write_text(json.dumps({"mcpServers": servers}))
+        return subprocess.CompletedProcess(list(argv), self.returncode, self.stdout, "")
+
+
 @pytest.fixture()
 def isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     for name in ("state", "config", "cache", "home"):
@@ -239,6 +273,38 @@ def test_a_config_with_comments_is_never_rewritten(isolated: Path) -> None:
     assert not result.ok and "left untouched" in result.message
     assert config.read_text() == original
     assert json.loads(result.snippet)["mcpServers"]["saberops"]["args"] == ["mcp", "serve"]
+
+
+def test_antigravity_remove_restores_an_originally_empty_config(isolated: Path) -> None:
+    """N16: an empty registry file stays empty, not ``{"mcpServers": {}}``."""
+    config = isolated / ".gemini" / "config" / "mcp_servers.json"
+    config.parent.mkdir(parents=True)
+    config.write_bytes(b"")
+    runner = AntigravityRunner(isolated)
+
+    assert connect("antigravity", home=isolated, runner=runner).ok
+    added = json.loads(config.read_text())
+    assert added["mcpServers"]["saberops"]["command"] == "/opt/orch"
+
+    removed = disconnect("antigravity", home=isolated, runner=runner, skill=False)
+    assert removed.ok
+    assert "pre-connect content" in removed.message
+    assert config.read_bytes() == b""
+
+
+def test_antigravity_remove_keeps_a_server_the_owner_added_later(isolated: Path) -> None:
+    """Restoration never discards a registry entry that is not ours."""
+    config = isolated / ".gemini" / "config" / "mcp_servers.json"
+    config.parent.mkdir(parents=True)
+    config.write_text(json.dumps({"mcpServers": {"other": {"command": "/opt/other"}}}))
+    runner = AntigravityRunner(isolated, extra_server=True)
+
+    assert connect("antigravity", home=isolated, runner=runner).ok
+    assert disconnect("antigravity", home=isolated, runner=runner, skill=False).ok
+
+    servers = json.loads(config.read_text(encoding="utf-8"))["mcpServers"]
+    assert "saberops" not in servers
+    assert servers["other"]["command"] == "/opt/other"
 
 
 def test_connected_state_reads_each_agents_own_registry(isolated: Path) -> None:

@@ -3844,6 +3844,37 @@ class Database:
         except Exception:
             return False
 
+    def settle_supervision_terminal(self, run_id: str, *, reason: str) -> bool:
+        """Clear owner attention when the run has a truthful terminal outcome.
+
+        A preempted run can still carry an older stall projection; once the
+        engine has terminalized it (and its job owns the continuation), a
+        later status read must not keep telling the owner to review it.
+        """
+        if not self._plan_schema_available:
+            return False
+        try:
+            with self._get_connection() as conn:
+                cur = conn.execute(
+                    """
+                    UPDATE supervision
+                    SET health_state = ?, health_reason = ?, manager_state = ?,
+                        updated_at = ?
+                    WHERE run_id = ?
+                    """,
+                    (
+                        HealthState.TERMINAL.value,
+                        reason,
+                        ManagerState.ATTACHED.value,
+                        current_iso_timestamp(),
+                        run_id,
+                    ),
+                )
+                conn.commit()
+                return cur.rowcount > 0
+        except Exception:
+            return False
+
     def get_supervision(self, run_id: str) -> SupervisionRecord | None:
         if not self._plan_schema_available:
             return None

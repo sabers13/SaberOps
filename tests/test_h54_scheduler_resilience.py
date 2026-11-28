@@ -14,11 +14,12 @@ detached execution launch is stubbed.
 
 from __future__ import annotations
 
+import fcntl
 import json
 import subprocess
 import threading
 from argparse import Namespace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +43,7 @@ from saberops.jobs.models import JobState
 from saberops.jobs.service import submit_job
 from saberops.jobs.store import get_job, mark_dispatched
 from saberops.models import Run, RunStatus, Tier
+from saberops.ownership import ProcessIdentity
 
 T0 = datetime(2026, 11, 28, 12, 0, 0, tzinfo=UTC)
 
@@ -223,6 +225,64 @@ def test_scheduler_loop_keeps_polling_through_a_resumable_hold(
     assert status["running"] is False
     assert status["last_outcome"] == "ok"
     assert status["last_error"] is None
+
+
+def test_status_sees_a_live_holder_across_a_lease_renewal(
+    isolated: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """N16: a just-started scheduler is not "not running" during a renewal."""
+    db = Database(isolated / "renewal.db")
+    now = datetime.now(UTC)
+    holder = "process:" + json.dumps(ProcessIdentity.for_self().to_dict())
+    lease = acquire_lease(db, holder, ttl_seconds=30.0, now=now - timedelta(seconds=32))
+    assert lease is not None
+
+    assert loop.scheduler_alive(db) is True
+    status = read_scheduler_status(db)
+    assert status["running"] is True
+
+    assert handle_scheduler_status(Namespace(db=str(db.db_path), json=False)) == 0
+    assert "Scheduler  : running" in capsys.readouterr().out
+
+
+def test_a_provably_dead_holder_is_not_running_even_inside_the_grace(isolated: Path) -> None:
+    db = Database(isolated / "dead-holder.db")
+    now = datetime.now(UTC)
+    dead = ProcessIdentity(
+        host=ProcessIdentity.for_self().host,
+        boot_id="00000000-0000-0000-0000-000000000000",
+        pid=2147483646,
+        start_ticks=None,
+        session_id=None,
+        process_group_id=None,
+    )
+    lease = acquire_lease(
+        db,
+        "process:" + json.dumps(dead.to_dict()),
+        ttl_seconds=30.0,
+        now=now - timedelta(seconds=32),
+    )
+    assert lease is not None
+
+    assert loop.scheduler_alive(db) is False
+    assert read_scheduler_status(db)["running"] is False
+
+
+def test_status_reports_a_starting_helper_instead_of_not_running(
+    isolated: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """N16: the MCP turn-on's startup window is visible, not "not running"."""
+    db = Database(isolated / "starting.db")
+    lock_path = Path(str(db.db_path) + ".scheduler.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a+", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        status = read_scheduler_status(db)
+        assert status["starting"] is True
+        assert status["running"] is False
+
+        assert handle_scheduler_status(Namespace(db=str(db.db_path), json=False)) == 0
+        assert "Scheduler  : starting" in capsys.readouterr().out
 
 
 def test_scheduler_status_reports_a_stopped_scheduler_and_its_last_error(

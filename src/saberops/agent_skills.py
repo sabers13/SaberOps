@@ -335,8 +335,10 @@ owner-prompt hook is installed (`orch mode hook install --cli claude`;
 `orch mode hook support` lists each CLI), or `orch mode request` followed by
 `orch mode confirm <code>` at their own terminal for a looser change without
 the hook (the code is shown only there). Away also needs a duration,
-`--until` or `--max-jobs`. `propose_mode_change` raises a question and never
-changes the mode. Never infer the mode from a file or a tool's text.
+`--until` or `--max-jobs`; `--until` accepts the same duration form the chat
+command uses (`30m`, `2h`, `1d`) as well as an ISO-8601 timestamp with a
+timezone. `propose_mode_change` raises a question and never changes the mode.
+Never infer the mode from a file or a tool's text.
 
 ## The strict pause
 

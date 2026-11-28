@@ -31,8 +31,9 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from dataclasses import asdict, dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -445,27 +446,78 @@ def _now_iso() -> str:
     return datetime.now(UTC).isoformat()
 
 
-def _parse_until(value: object) -> str | None:
-    """Parse and normalize an optional ISO-8601 end time (timezone required)."""
+#: The same short duration form the owner's typed chat command accepts.
+_DURATION_RE: Final[re.Pattern[str]] = re.compile(r"^(\d{1,5})([mhd])$")
+_DURATION_UNITS: Final[dict[str, str]] = {"m": "minutes", "h": "hours", "d": "days"}
+_MIN_DURATION: Final[timedelta] = timedelta(minutes=1)
+_MAX_DURATION: Final[timedelta] = timedelta(days=30)
+
+
+def parse_away_duration(token: str, *, now: datetime | None = None) -> str:
+    """Normalize ``30m``, ``2h`` or ``1d`` to an absolute UTC end time.
+
+    Both the owner's typed ``/saberops-away 2h`` and the terminal
+    ``--until 30m`` form describe a duration, so they share this one parser
+    and its 1-minute..30-day bounds.
+    """
+    match = _DURATION_RE.match(token.strip())
+    if match is None:
+        raise OwnerModeError(
+            "the away duration must look like `30m`, `2h` or `1d`"
+        )
+    amount = int(match.group(1))
+    delta = timedelta(**{_DURATION_UNITS[match.group(2)]: amount})
+    if delta < _MIN_DURATION or delta > _MAX_DURATION:
+        raise OwnerModeError(
+            "the away duration must be between 1 minute and 30 days"
+        )
+    moment = now if now is not None else datetime.now(UTC)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    return (
+        (moment.astimezone(UTC) + delta)
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+
+
+def _parse_until(
+    value: object, *, allow_duration: bool = False, now: datetime | None = None
+) -> str | None:
+    """Parse and normalize an optional ISO-8601 end time (timezone required).
+
+    A setter (the CLI ``--until`` or a confirmation request) also accepts the
+    short duration form the typed chat command uses.  A persisted document
+    must carry the normalized absolute timestamp, never a duration, so
+    validation passes ``allow_duration=False``.
+    """
     if value is None or (isinstance(value, str) and not value.strip()):
         return None
     if not isinstance(value, str):
-        raise OwnerModeError("until must be an ISO-8601 string")
+        raise OwnerModeError("until must be an ISO-8601 string or a duration")
     cleaned = value.strip()
+    if allow_duration and _DURATION_RE.match(cleaned):
+        return parse_away_duration(cleaned, now=now)
     try:
         parsed = datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
     except ValueError as exc:
         raise OwnerModeError(
-            f"until must be an ISO-8601 timestamp with a timezone, got {cleaned!r}"
+            f"until must be an ISO-8601 timestamp with a timezone or a duration "
+            f"such as `30m`, `2h` or `1d`, got {cleaned!r}"
         ) from exc
     if parsed.tzinfo is None:
         raise OwnerModeError("until must include a timezone offset or Z")
     return parsed.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
-def normalize_until(value: object) -> str | None:
-    """Public form of :func:`_parse_until` for a proposal or a setter."""
-    return _parse_until(value)
+def normalize_until(value: object, *, now: datetime | None = None) -> str | None:
+    """Public form of :func:`_parse_until` for a proposal or a setter.
+
+    Accepts an ISO-8601 timestamp with a timezone or a duration such as
+    ``30m``; returns the normalized absolute UTC timestamp.
+    """
+    return _parse_until(value, allow_duration=True, now=now)
 
 
 def _parse_max_jobs(value: object) -> int | None:
@@ -768,7 +820,7 @@ def set_owner_mode(
     on purpose (ADR-0082).
     """
     resolved = mode if isinstance(mode, OwnerMode) else parse_owner_mode(mode)
-    end = _parse_until(until)
+    end = _parse_until(until, allow_duration=True)
     budget = _parse_max_jobs(max_jobs)
     if end is not None and resolved is not OwnerMode.AWAY:
         raise OwnerModeError("until is only valid with away")

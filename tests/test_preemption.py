@@ -354,6 +354,62 @@ def test_exhausted_route_preempts_with_capsule_and_ref(tmp_path: Path) -> None:
     assert RunStatus.PREEMPTED in TERMINAL_RUN_STATUSES
 
 
+def test_preempted_run_stops_claiming_owner_attention(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """N16: after the park, ``orch status`` no longer says "Needs attention"."""
+    from argparse import Namespace
+
+    from saberops.cli import handle_status
+    from saberops.models import (
+        HealthState,
+        ManagerState,
+        SupervisionRecord,
+    )
+
+    repo = tmp_path / "repo"
+    base = _repo(repo)
+    db = _db(tmp_path)
+    _dispatched(db, str(repo), base, "job1", "run_old")
+    db.upsert_supervision(
+        SupervisionRecord(
+            run_id="run_old",
+            supervisor_identity=None,
+            supervisor_state=ManagerState.ATTENTION_REQUIRED.value,
+            worker_pid=None,
+            provider="synthetic-provider",
+            model="synthetic-model",
+            started_at=_NOW.isoformat(),
+            last_activity_at=_NOW.isoformat(),
+            health_state=HealthState.UNCERTAIN,
+            health_reason="attention: output_quiet_90s (not stall-confirmed)",
+            current_package_id=None,
+            current_attempt_id=None,
+            deadline_at=None,
+            transcript_path=None,
+            wake_condition=None,
+            manager_state=ManagerState.ATTENTION_REQUIRED,
+            updated_at=_NOW.isoformat(),
+        )
+    )
+    _quota_evidence(db, "run_old")
+
+    out = preemption.complete_preemption(
+        db, run_id="run_old", repo_path=repo, base_sha=base, now=_NOW
+    )
+
+    assert out.owned
+    supervision = db.get_supervision("run_old")
+    assert supervision is not None
+    assert supervision.manager_state is ManagerState.ATTACHED
+    assert supervision.health_state is HealthState.TERMINAL
+
+    assert handle_status(Namespace(db=str(db.db_path), run_id="run_old")) == 0
+    text = capsys.readouterr().out
+    assert "Status           : PREEMPTED" in text
+    assert "Needs attention" not in text
+
+
 def test_wip_checkpoint_commit_is_anchored_not_fabricated(tmp_path: Path) -> None:
     """Covers: prompt §3.1 immutable capsule+resume + exact SHA anchoring."""
     repo = tmp_path / "repo"

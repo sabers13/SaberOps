@@ -19,6 +19,7 @@ directory are injectable so tests never touch the owner's real agents.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -29,7 +30,7 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 from saberops.agent_skills import (
     SKILL_DESCRIPTIONS,
@@ -1478,6 +1479,128 @@ def _cli_remove(agent: Agent, project: bool) -> list[str]:
     return [agent.executable, "mcp", "remove", SERVER_NAME]
 
 
+#: MCP registries owned by a CLI whose exact file this repository cannot name.
+#: ``orch connect`` snapshots them before adding its entry and restores the
+#: original bytes on ``--remove``, so a config that was empty before the
+#: connection stays empty instead of ending as ``{"mcpServers": {}}``.
+CLI_REGISTRY_CANDIDATES: Final[dict[str, tuple[str, ...]]] = {
+    "antigravity": (
+        ".gemini/config/mcp_servers.json",
+        ".gemini/config/mcp_config.json",
+        ".gemini/antigravity/mcp_config.json",
+        ".gemini/antigravity-cli/mcp_config.json",
+    ),
+}
+
+#: A registry is a small hand-edited file; refuse to copy anything larger.
+_REGISTRY_SNAPSHOT_LIMIT = 256 * 1024
+
+
+def _cli_snapshot_path(agent: Agent, home: Path | None) -> Path:
+    from saberops.paths import saberops_state_dir
+
+    return saberops_state_dir() / "connect" / f"{agent.slug}.mcp-snapshot.json"
+
+
+def _registry_candidates(agent: Agent, home: Path | None) -> tuple[Path, ...]:
+    base = _home(home)
+    return tuple(base / name for name in CLI_REGISTRY_CANDIDATES.get(agent.slug, ()))
+
+
+def _snapshot_entry(path: Path) -> dict[str, Any] | None:
+    """One pre-connect file state, or ``None`` when it cannot be proven."""
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return {"exists": False}
+    except OSError:
+        return None
+    if len(raw) > _REGISTRY_SNAPSHOT_LIMIT:
+        return None
+    return {"exists": True, "content_b64": base64.b64encode(raw).decode("ascii")}
+
+
+def _capture_registry_snapshot(agent: Agent, home: Path | None) -> dict[str, Any] | None:
+    candidates = _registry_candidates(agent, home)
+    if not candidates:
+        return None
+    files: dict[str, Any] = {}
+    for path in candidates:
+        entry = _snapshot_entry(path)
+        if entry is None:
+            return None
+        files[str(path)] = entry
+    return {"version": 1, "agent": agent.slug, "files": files}
+
+
+def _load_registry_snapshot(path: Path) -> dict[str, Any] | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if (
+        not isinstance(data, dict)
+        or data.get("version") != 1
+        or not isinstance(data.get("files"), dict)
+    ):
+        return None
+    return data
+
+
+def _save_registry_snapshot(path: Path, snapshot: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(snapshot, sort_keys=True) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def _registry_has_no_servers(path: Path) -> bool:
+    """True when a JSON registry now holds no MCP server entries at all."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    servers = data.get("mcpServers", {})
+    return isinstance(servers, dict) and not servers
+
+
+def _restore_cli_registry(agent: Agent, home: Path | None) -> str:
+    """Put a CLI-owned registry back to its pre-connect bytes.
+
+    Restoration only happens when the registry has no other server left, so a
+    server the owner added between connect and remove is never discarded.  A
+    file that did not exist before the connection is removed again.  Returns a
+    short sentence for the result message, or ``""`` when nothing was restored.
+    """
+    snapshot_path = _cli_snapshot_path(agent, home)
+    snapshot = _load_registry_snapshot(snapshot_path)
+    if snapshot is None:
+        snapshot_path.unlink(missing_ok=True)
+        return ""
+    restored = False
+    for raw_path, entry in snapshot["files"].items():
+        path = Path(raw_path)
+        if not isinstance(entry, dict) or not _registry_has_no_servers(path):
+            continue
+        if entry.get("exists"):
+            try:
+                path.write_bytes(base64.b64decode(str(entry.get("content_b64", ""))))
+            except (OSError, ValueError):
+                continue
+        else:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                continue
+        restored = True
+    snapshot_path.unlink(missing_ok=True)
+    if not restored:
+        return ""
+    return "Restored its MCP config to the pre-connect content."
+
+
 def _json_path(agent: Agent, *, project: Path | None, home: Path | None) -> Path:
     if project is not None:
         return project / agent.project_file
@@ -1831,6 +1954,18 @@ def connect(
         )
     run = runner or _run
     commands = []
+    snapshot_path = (
+        _cli_snapshot_path(agent, home)
+        if agent.slug in CLI_REGISTRY_CANDIDATES
+        else None
+    )
+    snapshot: dict[str, Any] | None = None
+    if not dry_run and snapshot_path is not None:
+        # Keep the first pre-connect baseline: a later re-add must not
+        # overwrite it with the file that already contains our entry.
+        snapshot = _load_registry_snapshot(snapshot_path)
+        if snapshot is None:
+            snapshot = _capture_registry_snapshot(agent, home)
     if not dry_run:
         # Re-adding replaces a stale entry (an old orch path or profile).
         run(_cli_remove(agent, project is not None), project)
@@ -1873,6 +2008,8 @@ def connect(
                 commands=tuple(commands),
                 snippet=server_snippet(agent, profile=profile),
             )
+    if snapshot is not None and snapshot_path is not None:
+        _save_registry_snapshot(snapshot_path, snapshot)
     connected = ConnectResult(
         slug, True, _with_path_warning(message), commands=tuple(commands)
     )
@@ -1919,6 +2056,10 @@ def disconnect(
             res = ConnectResult(
                 slug, True, f"Disconnected {agent.name}.", commands=(" ".join(argv),)
             )
+    if agent.slug in CLI_REGISTRY_CANDIDATES and agent.method != "json":
+        restored = _restore_cli_registry(agent, home)
+        if restored:
+            res = replace(res, message=f"{res.message} {restored}".strip())
     if not skill:
         return _with_project_excludes(res, agent, project, removed=True)
     skill_result = remove_skill(slug, home=home, project=project)

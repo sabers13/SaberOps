@@ -625,6 +625,11 @@ class Job:
             "base_sha": self.base_sha,
             "goal": self.goal,
             "acceptance": self.acceptance,
+            # The planner's reviewer focus is also exposed at the top level so
+            # a consumer that reads the job payload does not have to mirror
+            # the requirements projection to find it.  It is the same value,
+            # never a second copy that can drift.
+            "review_focus": self.requirements.review_focus,
             "requirements": self.requirements.to_dict(),
             "priority": self.priority.value,
             "kind": self.kind.value,

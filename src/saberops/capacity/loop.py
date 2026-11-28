@@ -124,21 +124,42 @@ def _scheduler_path(db: Any) -> Path:
     return Path(owner.db_path).resolve()
 
 
+def _holder_liveness(holder: str) -> Any:
+    """Probe a scheduler holder's process identity, when one was recorded."""
+    from saberops.ownership import Liveness, ProcessIdentity, probe_liveness
+
+    if not holder.startswith("process:"):
+        return Liveness.UNKNOWN
+    try:
+        identity = ProcessIdentity.from_json(holder[len("process:"):])
+        return probe_liveness(identity)
+    except (ValueError, TypeError, KeyError):
+        return Liveness.UNKNOWN
+
+
 def _holder_dead(holder: str) -> bool:
     """Prove death only for scheduler holders with a recorded process identity."""
-    if not holder.startswith("process:"):
-        return False
-    try:
-        from saberops.ownership import Liveness, ProcessIdentity, probe_liveness
+    from saberops.ownership import Liveness
 
-        identity = ProcessIdentity.from_json(holder[len("process:"):])
-        return identity is not None and probe_liveness(identity) is Liveness.DEAD
-    except (ValueError, TypeError, KeyError):
-        return False
+    return _holder_liveness(holder) is Liveness.DEAD
+
+
+#: How long a live holder still counts after its lease timestamp lapses.
+#: The loop renews every tick (about two seconds); this only bridges a
+#: renewal or read that raced a status check, and a provably dead holder is
+#: never counted.  Takeover uses the timestamp alone, so work is not blocked.
+LEASE_RENEWAL_GRACE = 10.0
 
 
 def scheduler_alive(db: Any) -> bool:
-    """Report an unexpired scheduler lease without mutating the store."""
+    """Report a running scheduler without mutating the store.
+
+    A lease is authoritative while it is unexpired.  A lease whose timestamp
+    has just lapsed still names a live holder within
+    :data:`LEASE_RENEWAL_GRACE`; treating that moment as "not running" made
+    ``orch scheduler status`` disagree with a scheduler the MCP turn-on had
+    just started (and with ``orch scheduler start`` a moment later).
+    """
     path = _scheduler_path(db)
     if not path.exists():
         return False
@@ -148,10 +169,42 @@ def scheduler_alive(db: Any) -> bool:
                 "SELECT expires_at, holder_id FROM capacity_scheduler_lease WHERE lease_name = ?",
                 (DEFAULT_LEASE_NAME,),
             ).fetchone()
-        expires = parse_iso(row[0]) if row and isinstance(row[0], str) else None
-        return (expires is not None and expires > datetime.now(UTC)
-                and not _holder_dead(str(row[1])))
+        if row is None:
+            return False
+        expires = parse_iso(row[0]) if isinstance(row[0], str) else None
+        holder = str(row[1])
+        now = datetime.now(UTC)
+        if expires is not None and expires > now:
+            return not _holder_dead(holder)
+        from saberops.ownership import Liveness
+
+        if _holder_liveness(holder) is not Liveness.LIVE:
+            return False
+        return expires is None or (now - expires).total_seconds() <= LEASE_RENEWAL_GRACE
     except sqlite3.Error:
+        return False
+
+
+def scheduler_starting(db: Any) -> bool:
+    """True while another process holds the scheduler's startup lock.
+
+    ``saberops_on`` starts the detached helper under this lock; a status check
+    that lands in that short window must say "starting" instead of claiming no
+    scheduler exists.
+    """
+    lock_path = Path(str(_scheduler_path(db)) + ".scheduler.lock")
+    if not lock_path.exists():
+        return False
+    try:
+        with open(lock_path, "rb") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            else:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                return False
+    except OSError:
         return False
 
 
@@ -221,6 +274,7 @@ def read_scheduler_status(db: Any) -> dict[str, Any]:
     """Report liveness and the durable last tick/error of this store's scheduler."""
     data = {
         "running": scheduler_alive(db),
+        "starting": scheduler_starting(db),
         "db": str(_scheduler_path(db)),
         "status_file": str(scheduler_status_path(db)),
         "last_tick_at": None,
@@ -2219,6 +2273,7 @@ __all__ = [
     "DEFAULT_LEASE_NAME",
     "DEFAULT_LEASE_TTL",
     "DEFAULT_TICK_INTERVAL",
+    "LEASE_RENEWAL_GRACE",
     "SchedulerLease",
     "TickResult",
     "acquire_lease",
@@ -2228,6 +2283,8 @@ __all__ = [
     "release_lease",
     "renew_lease",
     "run_scheduler_loop",
+    "scheduler_alive",
+    "scheduler_starting",
     "scheduler_tick",
     "settle_failed_launch",
     "wake_scheduler",

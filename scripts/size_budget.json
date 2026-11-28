@@ -1,5 +1,5 @@
 {
-  "logic_lines": 185579,
+  "logic_lines": 185977,
   "suppression_comments": 383,
-  "reason": "H64 (ADR-0121): dirty-target submit refusal, the detached owner's recorded launch cause, and project-connect local excludes"
+  "reason": "H65: duration --until, top-level review_focus, antigravity config restore, preemption attention, scheduler liveness (rebased onto 5f8ed48)"
 }

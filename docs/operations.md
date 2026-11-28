@@ -177,7 +177,10 @@ runs the deterministic pacing scheduler loop in the foreground.
 store) and returns; it is the command `preflight` and the first-run walkthrough
 give an owner, so setup never has to occupy a terminal. Both start paths take
 the shared scheduler lease, so a second call reports the running helper instead
-of starting a second one. Queued jobs are
+of starting a second one. `orch scheduler status` reports `running` for an
+unexpired lease or a live holder across a renewal, and `starting` while another
+process holds the startup lock, so a scheduler an MCP turn-on just launched is
+never reported as "not running". Queued jobs are
 scheduled in strict priority order: `URGENT` > `NORMAL` > `BACKGROUND`, with
 earliest deadline first, then FIFO by creation time. `BACKGROUND` jobs require
 binding-window pace >= 4.0 %/h.
