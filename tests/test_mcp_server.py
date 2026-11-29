@@ -701,6 +701,22 @@ class StdioServer:
             params["name"] = name
         return self.request("tools/call", params, timeout=timeout)
 
+    def send_request(self, method: str, params: dict[str, Any]) -> int:
+        """Send one request and return its id without waiting for the answer."""
+        self._next_id += 1
+        self._send(
+            {"jsonrpc": "2.0", "id": self._next_id, "method": method, "params": params}
+        )
+        return self._next_id
+
+    def read_response(self, *, timeout: float) -> dict[str, Any] | None:
+        """Read one response line, or ``None`` when none arrives in ``timeout``."""
+        assert self.process.stdout is not None
+        line = _readline(self.process.stdout, timeout)
+        if not line:
+            return None
+        return cast(dict[str, Any], json.loads(line))
+
     def _stderr_tail(self) -> str:
         assert self.process.stderr is not None
         if self.process.poll() is None:
@@ -884,6 +900,90 @@ def test_h62_a_restart_loads_while_a_fetch_waits(rig: RigEnvironment) -> None:
         if second is not None:
             second.close()
         first.close()
+
+
+@pytest.mark.packaged_routing_default
+def test_n18_a_client_that_gives_up_mid_wait_keeps_the_session(
+    rig: RigEnvironment,
+) -> None:
+    """N18: a cancelled fetch is abandoned, never answered late.
+
+    Closest covered case: ``test_h62_a_long_wait_keeps_the_planning_heartbeat_fresh``
+    drives the same long advisor fetch through the same stdio server, but its
+    client always waits for the answer.  It cannot be extended because this
+    failure needs a client that stops waiting mid-call (Antigravity cancels at
+    180 s) and then keeps using the connection: the late reply to an abandoned
+    request is what Antigravity reported as ``invalid request``, closed the
+    transport over, and the resulting process exit released the planning lease.
+    """
+    rig.set_worker_mode("commit", report_text=ADVICE, advisor_delay_seconds=8)
+    set_advisor_route(rig.repo, provider="codex", model=ADVISOR_MODEL, call_budget=3)
+    job_id, run_id = _run_job(rig, goal="Give up on an advisor fetch")
+    # The owner's AI-CLI session is the only presence, exactly as in N18.
+    rig.end_attendance()
+    rig.monkeypatch.setenv("SABEROPS_PLANNING_HEARTBEAT_TIMEOUT", "3")
+
+    server = StdioServer(
+        rig,
+        env={
+            "SABEROPS_MCP_HEARTBEAT_SECONDS": "0.5",
+            "SABEROPS_PLANNING_HEARTBEAT_TIMEOUT": "3",
+        },
+    )
+    try:
+        started = _structured(
+            server.call_tool("ask_advisor", {"job_id": job_id, "question": QUESTION})
+        )
+        assert started["status"] == "started", started
+        call_id = started["call_id"]
+
+        # A fetch whose wait outlives the client's cap; the client gives up on
+        # it the way Antigravity does: a cancellation notification, no reply
+        # expected, and the same connection stays in use afterwards.
+        abandoned = server.send_request(
+            "tools/call",
+            {
+                "name": "ask_advisor",
+                "arguments": {
+                    "job_id": job_id,
+                    "call_id": call_id,
+                    "wait_seconds": 60,
+                },
+            },
+        )
+        time.sleep(0.5)
+        server.notify(
+            "notifications/cancelled",
+            {"requestId": abandoned, "reason": "client call cap"},
+        )
+
+        # The abandoned request gets no answer at all: a reply to an id the
+        # client already forgot is a protocol violation, not a courtesy.
+        assert server.read_response(timeout=2.0) is None
+        assert server.alive(), server._stderr_tail()
+
+        # The transport never stopped reading: a later call is served at once
+        # instead of waiting out the abandoned fetch.
+        assert server.request("ping", {}, timeout=3.0)["result"] == {}
+        live = presence()
+        assert live.live, f"the planning lease went stale after the cancel: {live.detail}"
+        assert not refresh_gate().closed, "the cancel auto-paused the work gate"
+
+        # The work itself is untouched: the same handle still answers, and the
+        # abandoned fetch never spent a second call from the job's budget.
+        fetched = _structured(
+            server.call_tool(
+                "ask_advisor",
+                {"job_id": job_id, "call_id": call_id, "wait_seconds": 20},
+            )
+        )
+        assert fetched["status"] == "answered", fetched
+        assert fetched["advice"] == ADVICE
+        assert len(rig.db().get_events_by_type(run_id, ADVISOR_CALL_EVENT)) == 1
+        # No late reply for the abandoned id trails the answer either.
+        assert server.read_response(timeout=1.0) is None
+    finally:
+        server.close()
 
 
 @pytest.mark.packaged_routing_default

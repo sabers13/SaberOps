@@ -1132,8 +1132,9 @@ def test_h56_an_advisor_slower_than_the_client_cap_still_answers(
     """H37 N7: a turn slower than Codex's 300 s cap answers through polls.
 
     The fake advisor takes 301 s, longer than the tightest measured client call
-    cap (300 s).  Every tools/call stays under the 240 s poll bound, the handle
-    comes back immediately, and the answer is recorded on the run.
+    cap (300 s).  Every tools/call stays under the poll bound, the handle comes
+    back immediately, and the answer is recorded on the run.  H66/N18 added the
+    tighter Antigravity cap (180 s): the bound and the clamp both stay under it.
     """
     rig = build_lifecycle_rig(tmp_path, monkeypatch)
     db = rig.db()
@@ -1164,6 +1165,14 @@ def test_h56_an_advisor_slower_than_the_client_cap_still_answers(
     # No single tool call approached Codex's measured 300 s cap.
     assert max(durations) < 300.0
     assert all(duration <= MAX_ADVISOR_POLL_SECONDS + 5 for duration in durations)
+    # N18: Antigravity cancels a tools/call at 180 s, so the bound is well under
+    # it and a larger requested wait is clamped to the same bound.
+    assert MAX_ADVISOR_POLL_SECONDS < 180.0
+    from saberops.mcp.tools import _advisor_wait_seconds
+
+    assert _advisor_wait_seconds({"wait_seconds": 10_000}, default=0.0) == (
+        MAX_ADVISOR_POLL_SECONDS
+    )
     advice = db.get_events_by_type(run_id, ADVISOR_ADVICE_EVENT)
     assert len(advice) == 1
     assert (advice[0].payload or {})["advice"] == ADVICE

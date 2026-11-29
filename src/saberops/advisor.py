@@ -92,10 +92,13 @@ DEFAULT_ADVISOR_TIMEOUT_SECONDS: Final[float] = 600.0
 MIN_ADVISOR_TIMEOUT_SECONDS: Final[float] = 1.0
 MAX_ADVISOR_TIMEOUT_SECONDS: Final[float] = 3600.0
 #: The tightest MCP client call cap H37 measured is Codex's 300 s (300,044 ms);
-#: a Claude turn ends at 360 s.  A poll waits below both caps, so the handle
-#: always comes back inside the client's own bound while the advisor's route
-#: bound stays the outer limit of the model turn itself (ADR-0114).
-MAX_ADVISOR_POLL_SECONDS: Final[float] = 240.0
+#: a Claude turn ends at 360 s, and H66/N18 measured Antigravity cancelling a
+#: ``tools/call`` at 180 s (``timed out after 3m0s``).  A poll waits well below
+#: the smallest of those, so the handle always comes back inside the client's
+#: own bound while the advisor's route bound stays the outer limit of the model
+#: turn itself (ADR-0114, ADR-0123).  A planner that still needs longer polls
+#: again with the same ``call_id``.
+MAX_ADVISOR_POLL_SECONDS: Final[float] = 120.0
 DEFAULT_ADVISOR_POLL_SECONDS: Final[float] = 60.0
 #: A call that outlives its route bound plus this grace without recording an
 #: outcome was lost with the process that held it (a restarted engine).

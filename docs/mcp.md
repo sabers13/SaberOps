@@ -335,7 +335,8 @@ counted in per-job usage.
 The model turn never runs inside the planner's `tools/call` (ADR-0114). The
 first `ask_advisor` call records the call and returns a handle with
 `status: "started"`; calling it again with that `call_id` waits up to
-`wait_seconds` (default 60 s, never more than 240 s) for the answer and returns
+`wait_seconds` (default 60 s, never more than 120 s — under the smallest client
+call cap measured, Antigravity's 180 s) for the answer and returns
 `status: "answered"` with the advice, `status: "running"` while the turn is
 still going, or `status: "lost"` when the engine that held it ended before it
 answered. The answer or refusal is recorded on the run either way, so a late
@@ -349,6 +350,12 @@ returns an error without spending a call from the job's budget. A malformed
 request, an unrenderable result or a disconnected client costs at most one
 JSON-RPC error: the transport never exits and takes a started advisor turn
 with it.
+
+A client that cancels a fetch mid-wait (ADR-0123) is heard while the handler is
+still waiting: the abandoned request gets no response at all, the session keeps
+serving, the planning lease stays held, and the advisor's answer is fetched by
+a later call with the same `call_id`. Cancelling a fetch never spends a call
+from the job's budget and never releases the lease.
 
 `answer_question` accepts only `authority: "PLAN"` (legacy `ORCHESTRATOR` is
 accepted and mapped). Owner authority is not exercisable over MCP:

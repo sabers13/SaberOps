@@ -49,6 +49,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from saberops.mcp.cancel import current_request_cancelled
 from saberops.mcp.errors import (
     ForbiddenOperationError,
     InvalidParamsError,
@@ -1509,6 +1510,10 @@ def _wait_job(context: ServerContext, arguments: Mapping[str, Any]) -> dict[str,
                     "outcome": "needs_attention",
                     "question": question_view(question),
                 }
+        if current_request_cancelled():
+            # The client abandoned this wait (a cancelled tool call, H66/N18);
+            # the job is untouched and a later call reads it again.
+            return {**result, "timed_out": False, "outcome": "cancelled"}
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return {**result, "timed_out": True, "outcome": "timeout"}
@@ -2284,7 +2289,13 @@ def _poll_advisor_call(
 
     deadline = time.monotonic() + wait_seconds
     status = advisor_call_status(db, job, call_id)
+    cancelled = False
     while status["status"] == "running":
+        if current_request_cancelled():
+            # The planner gave up on this fetch (H66/N18).  The call itself
+            # keeps running; the answer is fetched again against its handle.
+            cancelled = True
+            break
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
@@ -2297,6 +2308,8 @@ def _poll_advisor_call(
         status = advisor_call_status(db, job, call_id)
 
     state = status["status"]
+    if cancelled and state == "running":
+        state = "cancelled"
     if state == "unknown":
         raise NotFoundError(
             f"unknown advisor call: {call_id}",
@@ -2324,6 +2337,13 @@ def _poll_advisor_call(
     if state == "lost":
         payload["reason"] = status.get("reason")
         payload["next_action"] = "ask_advisor with a new question"
+        return payload
+    if state == "cancelled":
+        payload["next_action"] = (
+            "this fetch was abandoned by the client; the call keeps running, so "
+            "call ask_advisor with this call_id again to fetch the answer "
+            f"(wait_seconds up to {MAX_ADVISOR_POLL_SECONDS:g})"
+        )
         return payload
     payload["started_at"] = status.get("started_at")
     payload["next_action"] = (
