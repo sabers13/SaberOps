@@ -213,6 +213,13 @@ _OWNER_MODE_VALUES = ["ask-me", "critical-only", "away"]
 #: clients.
 _PROXY_CALLER_ID = re.compile(r"^proxy:[a-z0-9][a-z0-9._-]{0,63}$")
 
+#: Tools whose handler waits on durable evidence.  They run outside the
+#: registry's lease flock because a waiting call must not block the
+#: planning-session heartbeat or a client restart (H62/N13); ``wait_job`` and
+#: the advisor poll each only read state, and ``ask_advisor`` fences its own
+#: short start section.
+_UNGUARDED_WAIT_TOOLS: frozenset[str] = frozenset({"ask_advisor", "wait_job"})
+
 #: Field names that would let a caller choose a billing/model route
 #: (ADR-0001 invariant 3: callers state requirements only).
 _REQUIREMENT_FIELD_DENYLIST: tuple[str, ...] = (
@@ -404,7 +411,12 @@ class ToolRegistry:
             # Create-only and outside the writer's flock: the planner keeps the
             # lease, and this call only inserts a new queued job.
             return spec.handler(arguments)
-        if self._lease is None or name == "wait_job":
+        if self._lease is None or name in _UNGUARDED_WAIT_TOOLS:
+            # A tool that waits for durable evidence must never hold the lease
+            # flock for the length of its wait (H62/N13): the heartbeat thread
+            # and a restarting client both need that flock, and a held wait
+            # made the planning presence look crashed.  The handler fences its
+            # own short start section instead.
             return spec.handler(arguments)
         with self._lease.guarded_call(mutating=spec.mutating) as owned:
             if spec.mutating and not owned:
@@ -2154,7 +2166,12 @@ def _ask_advisor(context: ServerContext, arguments: Mapping[str, Any]) -> dict[s
 
     if call_id:
         return _poll_advisor_call(
-            db, job_id=job_id, job=job, call_id=call_id, wait_seconds=wait_seconds
+            db,
+            job_id=job_id,
+            job=job,
+            call_id=call_id,
+            wait_seconds=wait_seconds,
+            lease=context.lease,
         )
 
     question = _require_text(arguments, "question", what="question")
@@ -2186,25 +2203,35 @@ def _ask_advisor(context: ServerContext, arguments: Mapping[str, Any]) -> dict[s
         )
 
     try:
-        started = start_advisor_call(
-            db,
-            repo=job.repo,
-            run_id=run_id,
-            registry=AdapterRegistry.default(),
-            attempt_id=attempt.id if attempt is not None else None,
-            task=run.task,
-            question=question,
-            attempts=attempts,
-            base_sha=(
-                (attempt.base_sha if attempt is not None else None) or run.base_commit
-            ),
-            prior_worktree=attempt.worktree_path if attempt is not None else None,
-            on_advice=_record_ledger,
-        )
+        with context.lease.guarded_call(mutating=False):
+            # Only the short start section is fenced.  The poll below must not
+            # hold the flock (H62/N13): the lease heartbeat and a restarting
+            # client both take it, and a fetch that held it made the planning
+            # session look dead.
+            started = start_advisor_call(
+                db,
+                repo=job.repo,
+                run_id=run_id,
+                registry=AdapterRegistry.default(),
+                attempt_id=attempt.id if attempt is not None else None,
+                task=run.task,
+                question=question,
+                attempts=attempts,
+                base_sha=(
+                    (attempt.base_sha if attempt is not None else None) or run.base_commit
+                ),
+                prior_worktree=attempt.worktree_path if attempt is not None else None,
+                on_advice=_record_ledger,
+            )
     except AdvisorRefused as exc:
         raise ToolError(f"{exc.code}: {exc}", data={"code": exc.code}) from exc
     handle = _poll_advisor_call(
-        db, job_id=job_id, job=job, call_id=started.call_id, wait_seconds=wait_seconds
+        db,
+        job_id=job_id,
+        job=job,
+        call_id=started.call_id,
+        wait_seconds=wait_seconds,
+        lease=context.lease,
     )
     if handle["status"] == "running":
         handle["status"] = "started"
@@ -2235,8 +2262,14 @@ def _poll_advisor_call(
     job: Any,
     call_id: str,
     wait_seconds: float,
+    lease: Any | None = None,
 ) -> dict[str, Any]:
-    """Wait on one started call, exactly like ``wait_job`` waits on a job."""
+    """Wait on one started call, exactly like ``wait_job`` waits on a job.
+
+    ``lease`` is touched between sleeps: the wait itself keeps the planning
+    heartbeat fresh, so a client that asks for a long wait never lets the work
+    gate mistake an open session for a dead one (H62/N13).
+    """
     from saberops.advisor import MAX_ADVISOR_POLL_SECONDS, advisor_call_status
 
     deadline = time.monotonic() + wait_seconds
@@ -2246,6 +2279,11 @@ def _poll_advisor_call(
         if remaining <= 0:
             break
         time.sleep(min(0.5, remaining))
+        if lease is not None:
+            try:
+                lease.touch()
+            except Exception:  # pragma: no cover - a beat never fails a poll
+                pass
         status = advisor_call_status(db, job, call_id)
 
     state = status["status"]

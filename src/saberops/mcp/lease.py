@@ -285,20 +285,36 @@ class OrchestratorLease:
             return 900.0
 
     def read(self) -> LeaseRecord | None:
-        """Read the current record; ``None`` when absent or malformed."""
+        """Read the current record; ``None`` when absent or malformed.
+
+        Writers update the record in place under the lease flock, so a reader
+        can catch the file between truncate and write and see an empty or
+        partial document.  That is a few microseconds, not a dead session: a
+        short bounded retry keeps a heartbeat update from ever reading as "no
+        planner" and pausing every worker (H62/N13).
+        """
+        for attempt in range(3):
+            text = self._read_text()
+            if text is None:
+                return None
+            if text.strip():
+                try:
+                    payload = json.loads(text)
+                except ValueError:
+                    payload = None
+                if payload is not None:
+                    try:
+                        return LeaseRecord.from_mapping(payload)
+                    except (TypeError, ValueError, OverflowError):
+                        return None
+            if attempt < 2:
+                time.sleep(0.01)
+        return None
+
+    def _read_text(self) -> str | None:
         try:
-            text = self._path.read_text(encoding="utf-8")
+            return self._path.read_text(encoding="utf-8")
         except OSError:
-            return None
-        if not text.strip():
-            return None
-        try:
-            payload = json.loads(text)
-        except ValueError:
-            return None
-        try:
-            return LeaseRecord.from_mapping(payload)
-        except (TypeError, ValueError, OverflowError):
             return None
 
     def is_stale(self, record: LeaseRecord | None) -> bool:

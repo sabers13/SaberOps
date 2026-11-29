@@ -1,5 +1,5 @@
 {
-  "logic_lines": 184470,
-  "suppression_comments": 377,
-  "reason": "H61: optional owner concurrency ceilings are read by the scheduler tick, rendered in orch scheduler status, and set/cleared through the owner-approved orch config path (ADR-0118)"
+  "logic_lines": 184859,
+  "suppression_comments": 380,
+  "reason": "H62 (ADR-0119): advisor waits do not fence the lease; transport and lease-read hardening"
 }

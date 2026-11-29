@@ -341,6 +341,15 @@ still going, or `status: "lost"` when the engine that held it ended before it
 answered. The answer or refusal is recorded on the run either way, so a late
 answer is still retrievable through `catch_up`'s `advisor` block.
 
+A waiting call never fences the session (ADR-0119). The fetch does not hold the
+planning lease's `flock` while it waits and it touches the heartbeat between
+sleeps, so a long `wait_seconds` keeps the gate open, a client restarting the
+server still initializes (read-only), and an invalid or unknown `call_id`
+returns an error without spending a call from the job's budget. A malformed
+request, an unrenderable result or a disconnected client costs at most one
+JSON-RPC error: the transport never exits and takes a started advisor turn
+with it.
+
 `answer_question` accepts only `authority: "PLAN"` (legacy `ORCHESTRATOR` is
 accepted and mapped). Owner authority is not exercisable over MCP:
 `authority: "OWNER"` is refused with `-32010`, and a question whose decision
@@ -428,6 +437,10 @@ exclusive `flock` during each read-modify-write.
 
 * The first client to acquire becomes the writer; the lease is acquired during
   `initialize` and released at EOF.
+* A tool that waits on durable evidence (`wait_job`, and the `ask_advisor`
+  poll) runs outside the lease `flock` and keeps the heartbeat fresh while it
+  waits (ADR-0119). Only a short start section is fenced; a waiting call never
+  blocks the heartbeat or a client restart.
 * A second live client (a different, live `pid` holds the record) is read-only:
   calls to `submit_job`, `submit_plan`, `promote_scout`, `cancel_job`,
   `note_job`, `redirect_job`, `discard_note`, `resume_job`, `answer_question`,
