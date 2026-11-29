@@ -5,15 +5,42 @@ All tests carry docstring `Covers: ...` and execute purely in-memory.
 
 from __future__ import annotations
 
+import fcntl
+import json
+import subprocess
+import threading
+from argparse import Namespace
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
 
+import pytest
+from test_loop import _make_candidate, _make_routes
+from test_loop import _make_policy as _h47__make_policy
+from test_loop import _make_policy as _loop_make_policy
+
+from saberops import agent_connect
+from saberops.agent_connect import PROJECT_EXCLUDE_BEGIN, connect, disconnect, read_project_excludes
+from saberops.capacity import loop
+from saberops.capacity.ledger import record_owner_quota
+from saberops.capacity.loop import (
+    LAUNCH_FAILED_EVENT,
+    TickResult,
+    acquire_lease,
+    read_scheduler_status,
+    run_scheduler_loop,
+    scheduler_tick,
+)
 from saberops.capacity.scheduler import (
     DispatchDecision,
     ProbeDecision,
     WaitDecision,
     schedule,
 )
+from saberops.capacity.store import owner_connection
+from saberops.cli import handle_scheduler_status
+from saberops.config import RunConfig, resolve_run_config
 from saberops.control_plane.plans import (
     PlanSet,
     PoolMember,
@@ -26,6 +53,8 @@ from saberops.control_plane.policy import (
     ProviderPolicy,
     ProviderPolicyState,
 )
+from saberops.db import Database, current_iso_timestamp
+from saberops.git import GitManager
 from saberops.jobs.models import (
     NO_ROUTE_FOR_REQUIREMENTS,
     Job,
@@ -35,8 +64,23 @@ from saberops.jobs.models import (
     Priority,
     WaitingReason,
 )
-from saberops.models import QuotaState, RoutingState, WorkerCandidate
+from saberops.jobs.service import DirtyRepositoryError, cancel_job, submit_job
+from saberops.jobs.store import get_job, mark_dispatched, reconcile_transition
+from saberops.models import (
+    Attempt,
+    AttemptStatus,
+    QuotaState,
+    RoutingState,
+    Run,
+    RunStatus,
+    Tier,
+    WorkerCandidate,
+)
+from saberops.ownership import ProcessIdentity
+from saberops.project_settings import set_project_gate_command
 from saberops.routing_config import RoutingSnapshot
+from saberops.service import OrchestratorService
+from saberops.supervisor import RunSupervisor
 
 _NOW = datetime(2026, 10, 14, 12, 0, 0, tzinfo=UTC)
 
@@ -1021,3 +1065,714 @@ def test_stale_candidate_skip_is_named_on_the_dispatch_decision() -> None:
             "probe_harness": "codex",
         },
     )
+
+
+# ---------------------------------------------------------------------------
+# --- folded from tests/test_h47_resume_completion.py (H47) ---
+# ---------------------------------------------------------------------------
+
+PROBE_TASK = "H47 resume probe"
+
+
+T0 = datetime(2026, 11, 27, 12, 0, 0, tzinfo=UTC)
+
+
+def _git_repo(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-b", "main"], cwd=path, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "h47@example.com"], cwd=path, check=True)
+    subprocess.run(["git", "config", "user.name", "H47"], cwd=path, check=True)
+    (path / "README.md").write_text("# h47\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=path, check=True)
+    subprocess.run(
+        ["git", "commit", "-m", "initial"], cwd=path, check=True, capture_output=True
+    )
+    return path
+
+
+def _head(repo: Path) -> str:
+    return subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
+def _seed_run(
+    db: Database,
+    repo: Path,
+    run_id: str,
+    status: RunStatus,
+    *,
+    with_contracts: bool = False,
+) -> Run:
+    config = resolve_run_config(
+        task=PROBE_TASK,
+        target_repo=repo,
+        manual_tier=Tier.T1,
+        routing_mode="manual",
+        gate_command="true",
+    )
+    routing_json: str | None = None
+    control_json: str | None = None
+    control_digest: str | None = None
+    if with_contracts:
+        from saberops.control_plane import (
+            freeze_control_plane_policy,
+            load_control_plane_policy,
+        )
+        from saberops.routing_config import load_effective_routing, snapshot_to_payload
+
+        created = current_iso_timestamp()
+        routing_json = json.dumps(snapshot_to_payload(load_effective_routing(), created))
+        frozen_control = freeze_control_plane_policy(load_control_plane_policy())
+        control_json = frozen_control.as_json()
+        control_digest = frozen_control.digest
+    run = Run(
+        id=run_id,
+        task=PROBE_TASK,
+        target_repo=str(repo),
+        base_commit=_head(repo),
+        tier=Tier.T1,
+        training_allowed=True,
+        gate_command="true",
+        status=status,
+        created_at=current_iso_timestamp(),
+        config_json=json.dumps(config.as_dict()),
+        routing_snapshot_json=routing_json,
+        control_plane_snapshot_json=control_json,
+        control_plane_snapshot_digest=control_digest,
+    )
+    db.create_run(run)
+    return run
+
+
+def _failed_job(db: Database, repo: Path, run_id: str) -> str:
+    """A FAILED job whose one run is ``run_id`` (the ordinary dispatch chain)."""
+    submitted = submit_job(db, repo=repo, goal=PROBE_TASK)
+    job_id = submitted.job.job_id
+    mark_dispatched(db, job_id, run_id)
+    reconcile_transition(db, job_id, to=JobState.FAILED, failure_reason="RUN_FAILED")
+    return job_id
+
+
+def _stub_launch(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    launches: list[str] = []
+    monkeypatch.setattr(
+        RunSupervisor, "_launch", lambda self, run_id, config: launches.append(run_id)
+    )
+    return launches
+
+
+def _commit_candidate(db: Database, repo: Path, run_id: str) -> str:
+    candidate = _head(repo)
+    db.create_attempt(
+        Attempt(
+            id=f"{run_id}-a1",
+            run_id=run_id,
+            attempt_number=1,
+            provider="codex",
+            model="h47-model",
+            worktree_path=str(repo),
+            branch_name="main",
+            status=AttemptStatus.SUCCESS,
+            commit_sha=candidate,
+            created_at=current_iso_timestamp(),
+        )
+    )
+    return candidate
+
+
+@pytest.mark.parametrize("from_", ["scratch", "last_candidate"])
+def test_resume_stamps_the_dispatching_job_on_the_successor_run(
+    isolated: Path, monkeypatch: pytest.MonkeyPatch, from_: str
+) -> None:
+    repo = _git_repo(isolated / f"link-{from_}")
+    db = Database(isolated / f"link-{from_}.db")
+    _seed_run(db, repo, "run_link_src", RunStatus.FAILED, with_contracts=True)
+    if from_ == "last_candidate":
+        _commit_candidate(db, repo, "run_link_src")
+    job_id = _failed_job(db, repo, "run_link_src")
+    _stub_launch(monkeypatch)
+
+    payload = OrchestratorService(db=db).resume_job(job_id, from_=from_)
+
+    successor = db.get_run(payload["run_id"])
+    assert successor is not None
+    assert successor.job_id == job_id
+    job = get_job(db, job_id)
+    assert job is not None and job.current_run_id == payload["run_id"]
+
+
+def _scheduler_inputs(db: Database) -> tuple[Any, Any]:
+    record_owner_quota(
+        db, "codex", "chatgpt-plus", 100.0, None, source="OWNER", now=T0
+    )
+    routes = _make_routes(((_make_candidate("codex", "gpt-5"),),))
+    policy = _h47__make_policy(posture_now=T0)
+    return routes, policy
+
+
+@pytest.mark.parametrize("from_", ["scratch", "last_candidate"])
+def test_completed_resumed_run_advances_its_job_and_the_next_tick_dispatches(
+    isolated: Path, monkeypatch: pytest.MonkeyPatch, from_: str
+) -> None:
+    repo = _git_repo(isolated / f"finish-{from_}")
+    db = Database(isolated / f"finish-{from_}.db")
+    _seed_run(db, repo, "run_finish_src", RunStatus.FAILED, with_contracts=True)
+    if from_ == "last_candidate":
+        _commit_candidate(db, repo, "run_finish_src")
+    job_id = _failed_job(db, repo, "run_finish_src")
+    _stub_launch(monkeypatch)
+
+    payload = OrchestratorService(db=db).resume_job(job_id, from_=from_)
+    successor = payload["run_id"]
+    # The resumed run ends without ever holding a capacity reservation.
+    db.update_run(
+        successor,
+        RunStatus.COMPLETED,
+        completed_at=current_iso_timestamp(),
+        result_summary="resumed candidate completed",
+    )
+    queued = submit_job(db, repo=repo, goal="independent queued work").job.job_id
+
+    routes, policy = _scheduler_inputs(db)
+    lease = acquire_lease(db, "h47_finish", ttl_seconds=300.0, now=T0)
+    assert lease is not None
+    launched: list[str] = []
+
+    result = scheduler_tick(
+        db,
+        lease,
+        now=T0,
+        routes=routes,
+        policy=policy,
+        run_launcher=lambda job, decision, run_id: launched.append(job.job_id),
+        probes={},
+        clock_fn=lambda: T0,
+    )
+
+    assert result.reason != "legacy_running_without_reservation"
+    assert result.legacy_running_jobs == ()
+    finished = get_job(db, job_id)
+    assert finished is not None and finished.state is JobState.SUCCEEDED
+    assert queued in launched
+
+
+def test_one_stuck_legacy_job_does_not_stop_other_dispatch(
+    isolated: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _git_repo(isolated / "legacy-repo")
+    db = Database(isolated / "legacy.db")
+    _seed_run(db, repo, "run_legacy_src", RunStatus.FAILED)
+    job_id = _failed_job(db, repo, "run_legacy_src")
+    _stub_launch(monkeypatch)
+    successor = OrchestratorService(db=db).resume_job(job_id, from_="scratch")["run_id"]
+    # The exact stuck shape from H37: the job stayed RUNNING while its current
+    # run is terminal and nothing reserved capacity for it.
+    db.update_run(successor, RunStatus.FAILED, completed_at=current_iso_timestamp())
+    queued = submit_job(db, repo=repo, goal="independent queued work").job.job_id
+
+    routes, policy = _scheduler_inputs(db)
+    lease = acquire_lease(db, "h47_legacy", ttl_seconds=300.0, now=T0)
+    assert lease is not None
+    launched: list[str] = []
+
+    result = scheduler_tick(
+        db,
+        lease,
+        now=T0,
+        routes=routes,
+        policy=policy,
+        run_launcher=lambda job, decision, run_id: launched.append(job.job_id),
+        probes={},
+        clock_fn=lambda: T0,
+    )
+
+    assert result.legacy_running_jobs == ()
+    assert result.dispatched >= 1
+    assert queued in launched
+
+
+def test_pending_run_without_attempt_can_be_cancelled(isolated: Path) -> None:
+    repo = _git_repo(isolated / "cancel-repo")
+    db = Database(isolated / "cancel.db")
+    _seed_run(db, repo, "run_pending_shape", RunStatus.PENDING)
+    job_id = submit_job(db, repo=repo, goal=PROBE_TASK).job.job_id
+    mark_dispatched(db, job_id, "run_pending_shape")
+    # The launch never produced an attempt, and its owner is already released.
+    owner = db.claim_execution_owner(
+        "run_pending_shape", identity=ProcessIdentity.for_self()
+    )
+    assert db.release_execution_owner(
+        "run_pending_shape",
+        owner_id=owner.owner_id,
+        generation=owner.generation,
+    )
+    assert db.get_attempts_for_run("run_pending_shape") == []
+
+    result = cancel_job(
+        db, job_id, run_canceller=RunSupervisor(db=db).cancel
+    )
+
+    assert result.cancelled is True
+    assert result.job.state is JobState.CANCELLED
+    run = db.get_run("run_pending_shape")
+    assert run is not None and run.status is RunStatus.FAILED
+
+
+# ---------------------------------------------------------------------------
+# --- folded from tests/test_h54_scheduler_resilience.py (H54) ---
+# ---------------------------------------------------------------------------
+
+_h54_T0 = datetime(2026, 11, 28, 12, 0, 0, tzinfo=UTC)
+
+
+def _h54_git_repo(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-b", "main"], cwd=path, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "h54@example.com"], cwd=path, check=True)
+    subprocess.run(["git", "config", "user.name", "H54"], cwd=path, check=True)
+    (path / "README.md").write_text("# h54\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=path, check=True)
+    subprocess.run(
+        ["git", "commit", "-m", "initial"], cwd=path, check=True, capture_output=True
+    )
+    return path
+
+
+def _pending_run(repo: Path, run_id: str) -> Run:
+    return Run(
+        id=run_id,
+        task="H54 launch probe",
+        target_repo=str(repo),
+        base_commit="abc1234",
+        tier=Tier.T1,
+        training_allowed=True,
+        gate_command="true",
+        status=RunStatus.PENDING,
+        created_at=current_iso_timestamp(),
+    )
+
+
+def _h54_scheduler_inputs(db: Database) -> tuple[Any, Any]:
+    record_owner_quota(db, "codex", "chatgpt-plus", 100.0, None, source="OWNER", now=_h54_T0)
+    routes = _make_routes(((_make_candidate("codex", "gpt-5"),),))
+    policy = _loop_make_policy(posture_now=_h54_T0)
+    return routes, policy
+
+
+def _reservation_states(db: Database, run_id: str) -> list[str]:
+    with owner_connection(db) as conn:
+        rows = conn.execute(
+            "SELECT state FROM capacity_reservations WHERE run_id = ?", (run_id,)
+        ).fetchall()
+    return [str(row["state"]) for row in rows]
+
+
+def test_failed_launch_names_its_reason_and_the_next_tick_runs_other_jobs(
+    isolated: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _h54_git_repo(isolated / "failed-launch-repo")
+    db = Database(isolated / "failed-launch.db")
+    bad = submit_job(db, repo=repo, goal="launch fails").job.job_id
+    routes, policy = _h54_scheduler_inputs(db)
+    lease = acquire_lease(db, "h54_launch", ttl_seconds=300.0, now=_h54_T0)
+    assert lease is not None
+
+    def failing_launcher(job: Any, decision: Any, run_id: str) -> None:
+        db.create_run(_pending_run(repo, run_id))
+        raise RuntimeError("target repository has uncommitted changes")
+
+    first = scheduler_tick(
+        db,
+        lease,
+        now=_h54_T0,
+        routes=routes,
+        policy=policy,
+        run_launcher=failing_launcher,
+        probes={},
+        clock_fn=lambda: _h54_T0,
+    )
+    assert first.ran is True
+    still_running = get_job(db, bad)
+    assert still_running is not None and still_running.state is JobState.RUNNING
+    bad_run = db.get_run(still_running.current_run_id or "")
+    assert bad_run is not None and bad_run.status is RunStatus.PENDING
+    recorded = db.get_events_by_type(bad_run.id, LAUNCH_FAILED_EVENT)
+    assert recorded and "uncommitted changes" in str(recorded[-1].payload)
+
+    # Independent work submitted after the failure still dispatches on the
+    # next tick, and the failed launch is named instead of stopping the store.
+    good = submit_job(db, repo=repo, goal="independent work").job.job_id
+    launched: list[str] = []
+    second = scheduler_tick(
+        db,
+        lease,
+        now=_h54_T0,
+        routes=routes,
+        policy=policy,
+        run_launcher=lambda job, decision, run_id: launched.append(job.job_id),
+        probes={},
+        clock_fn=lambda: _h54_T0,
+    )
+
+    assert second.ran is True
+    assert second.reason != "legacy_running_without_reservation"
+    failed = get_job(db, bad)
+    assert failed is not None and failed.state is JobState.FAILED
+    assert failed.failure_reason == "LAUNCH_FAILED"
+    settled_run = db.get_run(bad_run.id)
+    assert settled_run is not None and settled_run.status is RunStatus.FAILED
+    assert "uncommitted changes" in (settled_run.result_summary or "")
+    assert "Owner action:" in (settled_run.result_summary or "")
+    assert _reservation_states(db, bad_run.id) == ["RELEASED"]
+    assert any(change.job_id == bad for change in second.reconciled_changes)
+    assert good in launched
+
+    from saberops.cli import handle_job_get
+
+    assert handle_job_get(Namespace(job_id=bad, db=str(db.db_path), json=False)) == 0
+    shown = capsys.readouterr().out
+    assert "uncommitted changes" in shown
+    assert "Owner action:" in shown
+
+
+def test_unreserved_pending_run_does_not_stop_the_scheduler(isolated: Path) -> None:
+    """The exact H37 shape: RUNNING job, PENDING current run, no reservation."""
+    repo = _h54_git_repo(isolated / "legacy-pending-repo")
+    db = Database(isolated / "legacy-pending.db")
+    stuck = submit_job(db, repo=repo, goal="stuck pending run").job.job_id
+    run_id = "run_legacy_pending"
+    db.create_run(_pending_run(repo, run_id))
+    mark_dispatched(db, stuck, run_id)
+    good = submit_job(db, repo=repo, goal="independent work").job.job_id
+    routes, policy = _h54_scheduler_inputs(db)
+    lease = acquire_lease(db, "h54_legacy", ttl_seconds=300.0, now=_h54_T0)
+    assert lease is not None
+    launched: list[str] = []
+
+    result = scheduler_tick(
+        db,
+        lease,
+        now=_h54_T0,
+        routes=routes,
+        policy=policy,
+        run_launcher=lambda job, decision, run_id: launched.append(job.job_id),
+        probes={},
+        clock_fn=lambda: _h54_T0,
+    )
+
+    assert result.ran is True
+    assert result.reason != "legacy_running_without_reservation"
+    failed = get_job(db, stuck)
+    assert failed is not None and failed.state is JobState.FAILED
+    assert failed.failure_reason == "LAUNCH_FAILED"
+    settled = db.get_run(run_id)
+    assert settled is not None and settled.status is RunStatus.FAILED
+    assert "never produced a live execution owner" in (settled.result_summary or "")
+    assert "Owner action:" in (settled.result_summary or "")
+    assert good in launched
+
+
+def test_scheduler_loop_keeps_polling_through_a_resumable_hold(
+    isolated: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = Database(isolated / "loop-hold.db")
+    calls: list[str] = []
+    stop = threading.Event()
+
+    def fake_tick(*args: Any, **kwargs: Any) -> TickResult:
+        calls.append("tick")
+        if len(calls) == 1:
+            return TickResult(
+                ran=False,
+                reason="legacy_running_without_reservation",
+                legacy_running_jobs=("job_stuck",),
+            )
+        stop.set()
+        return TickResult(ran=True)
+
+    monkeypatch.setattr(loop, "scheduler_tick", fake_tick)
+
+    result = run_scheduler_loop(
+        db, tick_interval=0.01, stop_event=stop, holder_id="h54_loop_hold"
+    )
+
+    assert len(calls) == 2
+    assert result is not None and result.ran is True
+    status = read_scheduler_status(db)
+    assert status["running"] is False
+    assert status["last_outcome"] == "ok"
+    assert status["last_error"] is None
+
+
+def test_status_sees_a_live_holder_across_a_lease_renewal(
+    isolated: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """N16: a just-started scheduler is not "not running" during a renewal."""
+    db = Database(isolated / "renewal.db")
+    now = datetime.now(UTC)
+    holder = "process:" + json.dumps(ProcessIdentity.for_self().to_dict())
+    lease = acquire_lease(db, holder, ttl_seconds=30.0, now=now - timedelta(seconds=32))
+    assert lease is not None
+
+    assert loop.scheduler_alive(db) is True
+    status = read_scheduler_status(db)
+    assert status["running"] is True
+
+    assert handle_scheduler_status(Namespace(db=str(db.db_path), json=False)) == 0
+    assert "Scheduler  : running" in capsys.readouterr().out
+
+
+def test_a_provably_dead_holder_is_not_running_even_inside_the_grace(isolated: Path) -> None:
+    db = Database(isolated / "dead-holder.db")
+    now = datetime.now(UTC)
+    dead = ProcessIdentity(
+        host=ProcessIdentity.for_self().host,
+        boot_id="00000000-0000-0000-0000-000000000000",
+        pid=2147483646,
+        start_ticks=None,
+        session_id=None,
+        process_group_id=None,
+    )
+    lease = acquire_lease(
+        db,
+        "process:" + json.dumps(dead.to_dict()),
+        ttl_seconds=30.0,
+        now=now - timedelta(seconds=32),
+    )
+    assert lease is not None
+
+    assert loop.scheduler_alive(db) is False
+    assert read_scheduler_status(db)["running"] is False
+
+
+def test_status_reports_a_starting_helper_instead_of_not_running(
+    isolated: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """N16: the MCP turn-on's startup window is visible, not "not running"."""
+    db = Database(isolated / "starting.db")
+    lock_path = Path(str(db.db_path) + ".scheduler.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a+", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        status = read_scheduler_status(db)
+        assert status["starting"] is True
+        assert status["running"] is False
+
+        assert handle_scheduler_status(Namespace(db=str(db.db_path), json=False)) == 0
+        assert "Scheduler  : starting" in capsys.readouterr().out
+
+
+def test_scheduler_status_reports_a_stopped_scheduler_and_its_last_error(
+    isolated: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    db = Database(isolated / "status.db")
+
+    def fatal_tick(*args: Any, **kwargs: Any) -> TickResult:
+        return TickResult(ran=False, reason="ledger_read_error")
+
+    monkeypatch.setattr(loop, "scheduler_tick", fatal_tick)
+    result = run_scheduler_loop(db, tick_interval=0.01, holder_id="h54_status")
+
+    assert result is not None and result.reason == "ledger_read_error"
+    status = read_scheduler_status(db)
+    assert status["running"] is False
+    assert status["last_outcome"] == "ledger_read_error"
+    assert status["last_error"] == "ledger_read_error"
+    assert status["last_tick_at"] is not None
+    assert status["stopped_at"] is not None
+
+    assert handle_scheduler_status(Namespace(db=str(db.db_path), json=True)) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["running"] is False
+    assert payload["last_error"] == "ledger_read_error"
+
+    assert handle_scheduler_status(Namespace(db=str(db.db_path), json=False)) == 0
+    text = capsys.readouterr().out
+    assert "not running" in text
+    assert "ledger_read_error" in text
+
+
+# ---------------------------------------------------------------------------
+# --- folded from tests/test_h64_launch_failure.py (H64) ---
+# ---------------------------------------------------------------------------
+
+_h64_T0 = datetime(2026, 11, 28, 12, 0, 0, tzinfo=UTC)
+
+
+def _h64_git_repo(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-b", "main"], cwd=path, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "h64@example.com"], cwd=path, check=True)
+    subprocess.run(["git", "config", "user.name", "H64"], cwd=path, check=True)
+    (path / "README.md").write_text("# h64\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=path, check=True)
+    subprocess.run(
+        ["git", "commit", "-m", "initial"], cwd=path, check=True, capture_output=True
+    )
+    return path
+
+
+def _h64_scheduler_inputs(db: Database) -> tuple[Any, Any]:
+    record_owner_quota(db, "codex", "chatgpt-plus", 100.0, None, source="OWNER", now=_h64_T0)
+    routes = _make_routes(((_make_candidate("codex", "gpt-5"),),))
+    policy = _loop_make_policy(posture_now=_h64_T0)
+    return routes, policy
+
+
+def _h64_pending_run(repo: Path, run_id: str) -> Run:
+    config = RunConfig(task="H64 launch probe", target_repo=str(repo), gate_command="true")
+    return Run(
+        id=run_id,
+        task="H64 launch probe",
+        target_repo=str(repo),
+        base_commit="abc1234",
+        tier=Tier.T1,
+        training_allowed=True,
+        gate_command="true",
+        status=RunStatus.PENDING,
+        created_at=current_iso_timestamp(),
+        config_json=json.dumps(config.as_dict()),
+    )
+
+
+def test_submit_into_a_dirty_repo_names_the_entries_and_the_fix(
+    isolated: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _h64_git_repo(isolated / "dirty-repo")
+    (repo / ".mcp.json").write_text("{}\n", encoding="utf-8")
+    db = Database(isolated / "dirty.db")
+
+    with pytest.raises(DirtyRepositoryError) as caught:
+        submit_job(db, repo=repo, goal="must not queue on a dirty tree")
+    message = str(caught.value)
+    assert ".mcp.json" in message
+    assert "Commit, stash, or remove" in message
+    assert "never runs a job on a dirty tree" in message
+
+    # Nothing was queued: a submit that cannot start a run leaves no residue.
+    assert get_job(db, "anything") is None
+    with db._get_connection() as conn:
+        rows = conn.execute("SELECT job_id FROM jobs").fetchall()
+    assert rows == []
+
+    # The owner CLI prints the same explanation instead of "Invalid job".
+    from saberops.cli import main
+
+    code = main(
+        ["job", "submit", "--repo", str(repo), "--goal", "explained", "--db", str(db.db_path)]
+    )
+    assert code == 2
+    stderr = capsys.readouterr().err
+    assert ".mcp.json" in stderr
+    assert "Commit, stash, or remove" in stderr
+
+
+def test_the_owner_records_a_failed_detached_launch_and_the_next_tick_ends_the_job(
+    isolated: Path,
+) -> None:
+    repo = _h64_git_repo(isolated / "launch-repo")
+    set_project_gate_command(repo, "true")
+    db = Database(isolated / "launch.db")
+    job_id = submit_job(db, repo=repo, goal="launch on a dirty tree").job.job_id
+
+    # The tree changes after the submit and before the launch, which is exactly
+    # what a connect (or the owner) can do between the two.
+    (repo / ".mcp.json").write_text("{}\n", encoding="utf-8")
+
+    run = _h64_pending_run(repo, "run_h64_dirty")
+    db.create_run(run)
+    mark_dispatched(db, job_id, run.id)
+    routes, policy = _h64_scheduler_inputs(db)
+    lease = acquire_lease(db, "h64_launch", ttl_seconds=300.0, now=_h64_T0)
+    assert lease is not None
+
+    # The detached owner is this CLI entry; it fails at its clean-tree gate
+    # before it adopts the PENDING run, and records the real cause on the run.
+    from saberops.cli import handle_run
+
+    assert handle_run(Namespace(run_id=run.id, db=str(db.db_path))) == 1
+    still_pending = db.get_run(run.id)
+    assert still_pending is not None and still_pending.status is RunStatus.PENDING
+    recorded = db.get_events_by_type(run.id, LAUNCH_FAILED_EVENT)
+    assert recorded and "uncommitted or untracked changes" in str(recorded[-1].payload)
+
+    # One tick settles the abandoned launch with that exact cause.
+    result = scheduler_tick(
+        db, lease, now=_h64_T0, routes=routes, policy=policy, probes={}, clock_fn=lambda: _h64_T0
+    )
+    assert result.ran is True
+    failed_job = get_job(db, job_id)
+    assert failed_job is not None and failed_job.state is JobState.FAILED
+    assert failed_job.failure_reason == "LAUNCH_FAILED"
+    settled = db.get_run(run.id)
+    assert settled is not None and settled.status is RunStatus.FAILED
+    summary = settled.result_summary or ""
+    assert "uncommitted or untracked changes" in summary
+    assert "Owner action: fix the reported cause, then resubmit the job." in summary
+    assert any(change.job_id == job_id for change in result.reconciled_changes)
+
+
+class _ProjectClaudeRunner:
+    """Writes the project ``.mcp.json`` the real ``claude mcp add`` writes."""
+
+    def __init__(self) -> None:
+        self.calls: list[list[str]] = []
+
+    def __call__(self, argv: Any, cwd: Path | None) -> subprocess.CompletedProcess[str]:
+        args = list(argv)
+        self.calls.append(args)
+        if args[:3] == ["claude", "mcp", "add"] and cwd is not None:
+            (cwd / ".mcp.json").write_text(
+                '{"mcpServers": {"saberops": {"command": "/opt/orch"}}}\n',
+                encoding="utf-8",
+            )
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+
+def test_a_project_connect_keeps_the_run_target_tree_clean(
+    isolated: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _h64_git_repo(tmp_path / "connect-repo")
+    exclude = repo / ".git" / "info" / "exclude"
+    exclude.write_text("# owner local ignore\n.notes\n", encoding="utf-8")
+    monkeypatch.setattr(agent_connect, "orch_command", lambda: "/opt/orch")
+    runner = _ProjectClaudeRunner()
+
+    result = connect("claude", project=repo, skill=True, runner=runner)
+    assert result.ok, result.message
+    assert (repo / ".mcp.json").is_file()
+    assert (repo / ".claude" / "skills" / "saberops" / "SKILL.md").is_file()
+    assert GitManager.is_clean(repo), subprocess.run(
+        ["git", "status", "--porcelain"], cwd=repo, capture_output=True, text=True
+    ).stdout
+
+    entries = read_project_excludes(repo)
+    assert "/.mcp.json" in entries
+    assert "/.claude/skills/saberops/SKILL.md" in entries
+    text = exclude.read_text(encoding="utf-8")
+    assert PROJECT_EXCLUDE_BEGIN in text
+    assert "# owner local ignore" in text and ".notes" in text  # never rewritten away
+    assert "git add -f" in result.message and ".git/info/exclude" in result.message
+
+    # A disconnect removes what it wrote and leaves the tree clean as well.
+    assert disconnect("claude", project=repo, runner=runner).ok
+    assert not (repo / ".claude" / "skills" / "saberops").exists()
+    assert GitManager.is_clean(repo)
+
+    # The JSON agent's own config and timestamped backup are covered too.  An
+    # untracked config from an earlier connect is repaired by reconnecting.
+    (repo / "opencode.json").write_text('{"mcp": {"other": {"type": "local"}}}\n')
+    opened = connect("opencode", project=repo)
+    assert opened.ok, opened.message
+    assert (repo / "opencode.json").is_file()
+    backups = list(repo.glob("opencode.json.bak-saberops-*"))
+    assert backups
+    assert GitManager.is_clean(repo), subprocess.run(
+        ["git", "status", "--porcelain"], cwd=repo, capture_output=True, text=True
+    ).stdout
+    entries = read_project_excludes(repo)
+    assert "/opencode.json" in entries
+    assert all(f"/{item.relative_to(repo).as_posix()}" in entries for item in backups)

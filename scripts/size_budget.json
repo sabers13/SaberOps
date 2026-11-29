@@ -1,5 +1,5 @@
 {
-  "logic_lines": 185977,
+  "logic_lines": 186093,
   "suppression_comments": 383,
-  "reason": "H65: duration --until, top-level review_focus, antigravity config restore, preemption attention, scheduler liveness (rebased onto 5f8ed48)"
+  "reason": "H64: test list rule, extension evidence helpers, and their extended tests, re-recorded onto H65"
 }

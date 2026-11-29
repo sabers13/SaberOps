@@ -463,6 +463,10 @@ def test_worker_instructions_stay_short_and_carry_the_required_rules() -> None:
         "what you skipped",
         "what you did not check",
         "the risks",
+        "Test list first",
+        "before planning tests",
+        "extend the closest one where it",
+        "why it cannot be extended",
     ):
         assert phrase in flat, phrase
 

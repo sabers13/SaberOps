@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -25,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from lifecycle_rig import build_lifecycle_rig
 
 from saberops.accept import AcceptEngine, AcceptResult
 from saberops.config import RunConfig
@@ -35,7 +37,7 @@ from saberops.control_plane import (
     save_owner_bindings,
     upsert_owner_binding,
 )
-from saberops.db import Database
+from saberops.db import Database, current_iso_timestamp
 from saberops.gate_receipt import (
     FULL_GATE_RECEIPT_EVENT,
     record_receipt,
@@ -65,6 +67,7 @@ from saberops.models import (
     WorkerRequest,
     WorkerResult,
 )
+from saberops.provenance import mint_run_provenance
 from saberops.workers.base import WorkerAdapter
 from saberops.workers.registry import AdapterRegistry
 
@@ -1090,3 +1093,82 @@ def test_receipt_from_another_run_does_not_skip(
     )
     assert accepted.accepted is True
     assert gate_calls == [candidate]
+
+
+# ---------------------------------------------------------------------------
+# --- folded from tests/test_h32_gate_protection.py (H32) ---
+# ---------------------------------------------------------------------------
+
+def test_acceptance_blocks_a_tampered_conftest_and_rolls_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = build_lifecycle_rig(tmp_path, monkeypatch)
+    repo = rig.repo
+    base = rig.base_sha
+    marker = tmp_path / "conftest-ran"
+
+    task = "Add a conftest"
+    provenance = mint_run_provenance(repo, task)
+    run_id = provenance.run_id
+    branch = f"orch/{run_id}/a1"
+    worktree = tmp_path / "candidate"
+    _git(repo, "worktree", "add", "-b", branch, str(worktree), base)
+    (worktree / "conftest.py").write_text(
+        "import pathlib\n"
+        f"pathlib.Path({str(marker)!r}).write_text('ran')\n"
+        "import pytest\n",
+        encoding="utf-8",
+    )
+    _git(worktree, "add", "conftest.py")
+    _git(worktree, "commit", "-m", "worker weakens conftest.py")
+    candidate = _git(worktree, "rev-parse", "HEAD")
+
+    now = current_iso_timestamp()
+    db = rig.db()
+    db.create_run(
+        Run(
+            id=run_id,
+            task=task,
+            target_repo=str(repo),
+            base_commit=base,
+            tier=Tier.T1,
+            training_allowed=True,
+            gate_command=f"{sys.executable} -c 'import conftest'",
+            status=RunStatus.COMPLETED,
+            created_at=now,
+            completed_at=now,
+            project_id=provenance.project_id,
+            project_identity_json=provenance.identity.to_json(),
+            objective_id=provenance.objective_id,
+            config_json=json.dumps({"review_disabled": True}),
+        )
+    )
+    db.create_attempt(
+        Attempt(
+            id=f"{run_id}_a1",
+            run_id=run_id,
+            attempt_number=1,
+            provider="codex",
+            model="gpt-5.6-terra",
+            worktree_path=str(worktree),
+            branch_name=branch,
+            status=AttemptStatus.SUCCESS,
+            commit_sha=candidate,
+            created_at=now,
+            completed_at=now,
+            project_id=provenance.project_id,
+            objective_id=provenance.objective_id,
+            base_sha=base,
+        )
+    )
+
+    with pytest.raises(RuntimeError) as excinfo:
+        AcceptEngine(db=db).accept_run(run_id)
+
+    message = str(excinfo.value)
+    assert "GATE_PROTECTION_BLOCKED" in message or "GATE_PROTECTED_PATH_MUTATED" in message
+    assert "Owner decision required" in message
+    # The candidate's own conftest never ran; the target is back at its base.
+    assert marker.exists() is False
+    assert GitManager.get_head_commit(repo) == base
+    assert GitManager.is_clean(repo)

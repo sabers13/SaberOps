@@ -2,22 +2,27 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from itertools import count
 from pathlib import Path
 from typing import Any
 
 import pytest
+from lifecycle_rig import RigEnvironment, build_lifecycle_rig
 
+from saberops.accept import AcceptEngine
 from saberops.capacity.ledger import (
     PoolDraw,
     record_owner_quota,
     reserve,
 )
 from saberops.capacity.loop import (
+    DISPATCH_WINDOW_GRACE_SECONDS,
     _default_run_launcher,
     acquire_lease,
     check_lease,
@@ -26,7 +31,7 @@ from saberops.capacity.loop import (
     run_scheduler_loop,
     scheduler_tick,
 )
-from saberops.capacity.scheduler import WaitDecision
+from saberops.capacity.scheduler import DispatchDecision, WaitDecision
 from saberops.capacity.store import ensure_tables as ensure_capacity_tables
 from saberops.capacity.store import owner_connection
 from saberops.control_plane.plans import (
@@ -41,9 +46,16 @@ from saberops.control_plane.policy import (
     ProviderPolicy,
     ProviderPolicyState,
 )
-from saberops.db import Database
+from saberops.db import Database, current_iso_timestamp
 from saberops.jobs import store
+from saberops.jobs.dependencies import (
+    DEPENDENCY_FAILED_GUIDANCE,
+    DependencyCycleError,
+    UnknownDependencyError,
+    validate_job_dependencies,
+)
 from saberops.jobs.models import (
+    DISPATCH_WINDOW_LOST,
     RUN_FAILED,
     Job,
     JobRequirements,
@@ -51,7 +63,13 @@ from saberops.jobs.models import (
     Priority,
     WaitingReason,
 )
+from saberops.jobs.service import cancel_job, get_job, list_jobs, submit_job
+from saberops.jobs.store import IdempotencyConflictError
+from saberops.mcp.tools import ServerContext, build_default_registry
+from saberops.model_access.readiness_service import ReadinessService
 from saberops.models import Attempt, AttemptStatus, Run, RunStatus, Tier, WorkerCandidate
+from saberops.paths import owner_state_dir
+from saberops.provenance import mint_run_provenance
 from saberops.routing_config import RoutingSnapshot
 
 _NOW = datetime(2026, 10, 14, 12, 0, 0, tzinfo=UTC)
@@ -2479,3 +2497,892 @@ def test_scheduler_tick_legacy_guard_reservation_read_error_fails_closed(
     assert launched == []
     queued_after = store.get_job(owner_db, "guard_err_queued")
     assert queued_after is not None and queued_after.state == JobState.QUEUED
+
+
+# ---------------------------------------------------------------------------
+# --- folded from tests/test_c2b_dispatch_window.py (C2B) ---
+# ---------------------------------------------------------------------------
+
+T0 = datetime(2026, 10, 14, 12, 0, 0, tzinfo=UTC)
+
+
+LEASE_TTL = 30.0
+
+
+DEAD_HOLDER = "process:{\"host\": \"test\", \"pid\": 4, \"start_ticks\": 1}"
+
+
+_INSTANCES = count(1)
+
+
+# --------------------------------------------------------------------------
+# Fixtures and builders
+# --------------------------------------------------------------------------
+
+
+@pytest.fixture
+def _c2b_owner_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Database:
+    config_dir = tmp_path / "config"
+    config_dir.mkdir(parents=True, exist_ok=True)
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config_dir))
+    monkeypatch.setenv("XDG_STATE_HOME", str(state_dir))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    db = Database(tmp_path / "test_owner.db")
+    store.ensure_tables(db)
+    ensure_capacity_tables(db)
+    return db
+
+
+def _c2b_make_job(
+    job_id: str,
+    repo: str,
+    *,
+    state: JobState = JobState.QUEUED,
+    current_run_id: str | None = None,
+    run_ids: tuple[str, ...] = (),
+    created_at: str = T0.isoformat(),
+) -> Job:
+    return Job(
+        job_id=job_id,
+        idempotency_key=None,
+        caller_id="test",
+        repo=repo,
+        base_ref="main",
+        base_sha="abc1234",
+        goal=f"task for {job_id}",
+        acceptance=None,
+        requirements=JobRequirements(),
+        priority=Priority.NORMAL,
+        deadline=None,
+        not_before=None,
+        state=state,
+        waiting_reason=WaitingReason.NEW if state is JobState.QUEUED else None,
+        failure_reason=None,
+        eta=None,
+        eta_confidence=None,
+        current_run_id=current_run_id,
+        run_ids=run_ids,
+        created_at=created_at,
+        updated_at=created_at,
+        request_digest=f"dg_{job_id}",
+    )
+
+
+def _c2b_make_candidate(provider: str, model: str) -> WorkerCandidate:
+    return WorkerCandidate(provider=provider, model=model)
+
+
+def _c2b_make_routes() -> RoutingSnapshot:
+    return RoutingSnapshot(
+        schema_version=3,
+        source="test",
+        source_path=None,
+        content_hash="test-hash",
+        role_chains=(("BUILD", ((_c2b_make_candidate("openai", "gpt-5"),),)),),
+        strong_start=((_c2b_make_candidate("codex", "gpt-5.6-sol"),),),
+    )
+
+
+def _c2b_make_policy() -> ControlPlanePolicy:
+    verified_on = (T0.date() - timedelta(days=5)).isoformat()
+    return ControlPlanePolicy(
+        provider_policies={
+            name: ProviderPolicy(name, ProviderPolicyState.ALLOWED)
+            for name in ("codex", "openai", "anthropic", "opencode")
+        },
+        quota_pools={},
+        content_hash="test-policy-hash",
+        plans=PlanSet(
+            accounts={},
+            pool_plans={
+                "chatgpt-plus": PoolPlan(
+                    pool_id="chatgpt-plus",
+                    members=(
+                        PoolMember(route="openai", multiplier=1.0),
+                        PoolMember(route="codex", multiplier=1.0),
+                    ),
+                    windows=(Window(id="5h", duration_min=300),),
+                    mode="STRICT",
+                    red_line_pct=10.0,
+                    overage_possible=False,
+                ),
+            },
+            postures={
+                "openai": PostureRecord(
+                    "openai", "A", ttl_days=30, verified_on=verified_on
+                ),
+            },
+        ),
+    )
+
+
+def _repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".git").mkdir()
+    return repo
+
+
+def _insert_residue(
+    db: Database,
+    *,
+    job_id: str,
+    run_id: str,
+    dispatched_at: datetime,
+    holder: str = DEAD_HOLDER,
+    token: int = 4,
+    lease_expires_at: datetime | None = None,
+    run_store: str | Path | None = None,
+    with_context: bool = True,
+    repo: Path | None = None,
+) -> None:
+    """Durably reproduce the residue a kill inside the dispatch window leaves."""
+    repo_path = str(repo) if repo is not None else str(db.db_path.parent)
+    store.insert_job(
+        db,
+        _c2b_make_job(
+            job_id,
+            repo_path,
+            state=JobState.QUEUED,
+            created_at=dispatched_at.isoformat(),
+        ),
+        now=dispatched_at,
+    )
+    context = None
+    if with_context:
+        context = {
+            "holder_id": holder,
+            "fencing_token": token,
+            "lease_expires_at": (
+                lease_expires_at
+                if lease_expires_at is not None
+                else dispatched_at + timedelta(seconds=LEASE_TTL)
+            ).isoformat(),
+            "run_store": str(run_store) if run_store is not None else str(db.db_path),
+        }
+    store.mark_dispatched(
+        db, job_id, run_id, dispatch_context=context, now=dispatched_at
+    )
+    reserve(
+        db,
+        run_id=run_id,
+        job_id=job_id,
+        route="openai/gpt-5",
+        draws=[PoolDraw(pool_id="chatgpt-plus", window_id="5h", multiplier=1.0)],
+        size_bucket="M",
+        now=dispatched_at,
+    )
+
+
+def _reservation_states(db: Database, run_id: str) -> list[str]:
+    with owner_connection(db) as conn:
+        rows = conn.execute(
+            "SELECT state FROM capacity_reservations WHERE run_id = ? ORDER BY id",
+            (run_id,),
+        ).fetchall()
+    return [str(row["state"]) for row in rows]
+
+
+def _tick(db: Database, now: datetime, *, launched: list[str] | None = None) -> Any:
+    # Each restarted scheduler is a fresh instance generation (as the real loop
+    # is: its holder identity carries a per-run instance uuid).
+    lease = acquire_lease(
+        db, f"c2b_instance_{next(_INSTANCES)}", ttl_seconds=LEASE_TTL, now=now
+    )
+    assert lease is not None
+    try:
+        return scheduler_tick(
+            db,
+            lease,
+            now=now,
+            routes=_c2b_make_routes(),
+            policy=_c2b_make_policy(),
+            run_launcher=(
+                (lambda job, decision, run_id: launched.append(job.job_id))
+                if launched is not None
+                else (lambda job, decision, run_id: None)
+            ),
+            clock_fn=lambda: now,
+        )
+    finally:
+        from saberops.capacity.loop import release_lease
+
+        release_lease(db, lease, now=now)
+
+
+def _quota(db: Database, *, now: datetime = T0) -> None:
+    record_owner_quota(db, "openai", "chatgpt-plus", 100.0, None, source="OWNER", now=now)
+
+
+# --------------------------------------------------------------------------
+# The repair
+# --------------------------------------------------------------------------
+
+
+def test_dispatch_window_residue_is_requeued_once_then_failed(
+    _c2b_owner_db: Database, tmp_path: Path
+) -> None:
+    """A proven abandoned dispatch is requeued once; a repeat fails with a reason."""
+    repo = _repo(tmp_path)
+    _insert_residue(
+        _c2b_owner_db, job_id="residue", run_id="run_dead", dispatched_at=T0, repo=repo
+    )
+    _quota(_c2b_owner_db)
+
+    # Restarted scheduler, past the dead lease expiry plus the grace bound: the
+    # job is requeued (never started) and dispatched again in the same tick.
+    announced: list[str] = []
+    first = _tick(_c2b_owner_db, T0 + timedelta(seconds=60), launched=announced)
+    assert first.ran is True
+    assert first.dispatch_window_repaired == ("residue",)
+    job = store.get_job(_c2b_owner_db, "residue")
+    assert job is not None
+    assert job.state is JobState.RUNNING
+    assert job.current_run_id not in (None, "run_dead")
+    assert announced == ["residue"]
+    assert _reservation_states(_c2b_owner_db, "run_dead") == ["RELEASED"]
+    requeued = [
+        event
+        for event in store.list_events(_c2b_owner_db, "residue")
+        if event["kind"] == "requeued"
+    ]
+    assert requeued
+    assert (
+        store.list_events(_c2b_owner_db, "residue")[-1]["kind"] == "dispatched"
+    ), "the requeue is durable, then the job is dispatched again"
+
+    # The second loss (same job) is not requeued a third time: it fails loudly.
+    second_run = job.current_run_id
+    assert second_run is not None
+    second = _tick(_c2b_owner_db, T0 + timedelta(seconds=130))
+    assert second.ran is True
+    assert second.dispatch_window_repaired == ("residue",)
+    failed = store.get_job(_c2b_owner_db, "residue")
+    assert failed is not None
+    assert failed.state is JobState.FAILED
+    assert failed.failure_reason == DISPATCH_WINDOW_LOST
+    assert _reservation_states(_c2b_owner_db, second_run) == ["RELEASED"]
+
+
+def test_dispatch_window_grace_holds_young_dispatch(
+    _c2b_owner_db: Database, tmp_path: Path
+) -> None:
+    """A dispatch inside the grace window is not touched yet."""
+    repo = _repo(tmp_path)
+    _insert_residue(
+        _c2b_owner_db, job_id="young", run_id="run_young", dispatched_at=T0, repo=repo
+    )
+    just_inside = T0 + timedelta(seconds=LEASE_TTL + DISPATCH_WINDOW_GRACE_SECONDS - 5)
+    result = _tick(_c2b_owner_db, just_inside)
+    assert result.ran is False
+    assert result.reason == "running_run_status_unresolved"
+    assert result.unresolved_running_jobs == ("young",)
+    job = store.get_job(_c2b_owner_db, "young")
+    assert job is not None and job.state is JobState.RUNNING
+    assert job.current_run_id == "run_young"
+    assert _reservation_states(_c2b_owner_db, "run_young") == ["RESERVED"]
+
+
+def test_dispatch_without_a_lease_record_is_never_guessed(
+    _c2b_owner_db: Database, tmp_path: Path
+) -> None:
+    """A dispatch that recorded no scheduler identity is held, not reconciled."""
+    repo = _repo(tmp_path)
+    _insert_residue(
+        _c2b_owner_db,
+        job_id="legacy",
+        run_id="run_legacy",
+        dispatched_at=T0,
+        with_context=False,
+        repo=repo,
+    )
+    result = _tick(_c2b_owner_db, T0 + timedelta(hours=4))
+    assert result.ran is False
+    assert result.reason == "running_run_status_unresolved"
+    assert result.unresolved_running_jobs == ("legacy",)
+    job = store.get_job(_c2b_owner_db, "legacy")
+    assert job is not None and job.state is JobState.RUNNING
+    assert _reservation_states(_c2b_owner_db, "run_legacy") == ["RESERVED"]
+
+
+def test_dispatch_from_the_current_generation_is_held(
+    _c2b_owner_db: Database, tmp_path: Path
+) -> None:
+    """The scheduler that took the job is still the lease holder: hold, do not repair."""
+    repo = _repo(tmp_path)
+    lease = acquire_lease(_c2b_owner_db, "live_instance", ttl_seconds=LEASE_TTL, now=T0)
+    assert lease is not None
+    renewed = renew_lease(
+        _c2b_owner_db, lease, ttl_seconds=LEASE_TTL, now=T0 + timedelta(seconds=20)
+    )
+    assert renewed is not None
+    # The dispatch recorded the pre-renewal expiry of the *same* generation.
+    _insert_residue(
+        _c2b_owner_db,
+        job_id="live",
+        run_id="run_live",
+        dispatched_at=T0,
+        holder=lease.holder_id,
+        token=lease.fencing_token,
+        lease_expires_at=T0 + timedelta(seconds=LEASE_TTL),
+        repo=repo,
+    )
+    result = scheduler_tick(
+        _c2b_owner_db,
+        renewed,
+        now=T0 + timedelta(seconds=45),
+        routes=_c2b_make_routes(),
+        policy=_c2b_make_policy(),
+        clock_fn=lambda: T0 + timedelta(seconds=45),
+    )
+    assert result.ran is False
+    assert result.reason == "running_run_status_unresolved"
+    assert result.dispatch_window_repaired == ()
+    job = store.get_job(_c2b_owner_db, "live")
+    assert job is not None and job.state is JobState.RUNNING
+    assert _reservation_states(_c2b_owner_db, "run_live") == ["RESERVED"]
+
+
+def test_run_in_the_recorded_store_keeps_the_job_running(
+    _c2b_owner_db: Database, tmp_path: Path
+) -> None:
+    """A live project-local run is never terminalized, even past every bound."""
+    repo = _repo(tmp_path)
+    exec_db = Database(tmp_path / "project_local.db")
+    run_id = "run_project_local"
+    exec_db.create_run(
+        Run(
+            id=run_id,
+            task="project-local run",
+            target_repo=str(repo),
+            base_commit="abc1234",
+            tier=Tier.T2,
+            training_allowed=True,
+            gate_command="true",
+            status=RunStatus.RUNNING,
+            created_at=T0.isoformat(),
+            config_json="{}",
+        )
+    )
+    _insert_residue(
+        _c2b_owner_db,
+        job_id="split",
+        run_id=run_id,
+        dispatched_at=T0,
+        run_store=exec_db.db_path,
+        repo=repo,
+    )
+    assert _c2b_owner_db.get_run(run_id) is None
+    result = _tick(_c2b_owner_db, T0 + timedelta(hours=2))
+    assert result.ran is False
+    assert result.reason == "running_run_status_unresolved"
+    assert result.unresolved_running_jobs == ("split",)
+    job = store.get_job(_c2b_owner_db, "split")
+    assert job is not None and job.current_run_id == run_id
+    assert _reservation_states(_c2b_owner_db, run_id) == ["RESERVED"]
+    run_after = exec_db.get_run(run_id)
+    assert run_after is not None and run_after.status == RunStatus.RUNNING
+
+
+def test_one_repaired_row_does_not_hold_dispatch(
+    _c2b_owner_db: Database, tmp_path: Path
+) -> None:
+    """Repairing a residue and dispatching ordinary queued work happen in one tick."""
+    repo = _repo(tmp_path)
+    _insert_residue(
+        _c2b_owner_db, job_id="residue2", run_id="run_dead2", dispatched_at=T0, repo=repo
+    )
+    store.insert_job(
+        _c2b_owner_db,
+        _c2b_make_job(
+            "queued",
+            str(repo),
+            created_at=(T0 + timedelta(seconds=1)).isoformat(),
+        ),
+        now=T0,
+    )
+    _quota(_c2b_owner_db)
+    launched: list[str] = []
+    result = _tick(_c2b_owner_db, T0 + timedelta(seconds=60), launched=launched)
+    assert result.ran is True
+    assert result.dispatch_window_repaired == ("residue2",)
+    assert "queued" in launched
+    assert store.get_job(_c2b_owner_db, "queued") is not None
+    assert store.get_job(_c2b_owner_db, "queued").state is JobState.RUNNING  # type: ignore[union-attr]
+
+
+# --------------------------------------------------------------------------
+# The continuous loop
+# --------------------------------------------------------------------------
+
+
+def test_continuous_loop_keeps_running_until_the_window_clears(
+    _c2b_owner_db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The loop logs the hold and keeps polling instead of exiting silently."""
+    repo = _repo(tmp_path)
+    _insert_residue(
+        _c2b_owner_db, job_id="loop", run_id="run_loop", dispatched_at=T0, repo=repo
+    )
+    _quota(_c2b_owner_db)
+    monkeypatch.delenv("SABEROPS_DISABLE_AUTO_SCHEDULER", raising=False)
+
+    stop = threading.Event()
+    launched: list[str] = []
+    clock_calls = {"n": 0}
+
+    def clock() -> datetime:
+        clock_calls["n"] += 1
+        return T0 + timedelta(seconds=2 * clock_calls["n"])
+
+    def launcher(job: Job, decision: object, run_id: str) -> None:
+        launched.append(job.job_id)
+        stop.set()
+
+    result = run_scheduler_loop(
+        _c2b_owner_db,
+        once=False,
+        tick_interval=0.01,
+        holder_id="loop_instance",
+        stop_event=stop,
+        run_launcher=launcher,
+        routes=_c2b_make_routes(),
+        policy=_c2b_make_policy(),
+        now_fn=clock,
+    )
+
+    assert result is not None
+    assert result.ran is True
+    assert result.dispatch_window_repaired == ("loop",)
+    assert launched == ["loop"]
+    # It polled through several hold ticks before the bound passed.
+    assert clock_calls["n"] > 4
+    job = store.get_job(_c2b_owner_db, "loop")
+    assert job is not None and job.state is JobState.RUNNING
+    assert job.current_run_id not in (None, "run_loop")
+    assert _reservation_states(_c2b_owner_db, "run_loop") == ["RELEASED"]
+
+
+# ---------------------------------------------------------------------------
+# --- folded from tests/test_f8_job_dependencies.py (F8) ---
+# ---------------------------------------------------------------------------
+
+@pytest.fixture()
+def rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> RigEnvironment:
+    return build_lifecycle_rig(tmp_path, monkeypatch)
+
+
+def _f8_tick(db: Database, *, stub: bool = False) -> list[str]:
+    """Run one scheduler tick and return the job ids it dispatched.
+
+    ``stub`` replaces the launcher with one that records the dispatch and
+    creates no process; tests that must leave a running job behind use it so no
+    detached worker outlives the test.
+    """
+    launcher = (lambda job, decision, run_id: run_id) if stub else None
+    tick = run_scheduler_loop(
+        db,
+        once=True,
+        readiness_service=ReadinessService.for_owner_state(owner_state_dir()),
+        run_launcher=launcher,
+    )
+    assert tick is not None and tick.ran is True, tick
+    return [
+        decision.job.job_id
+        for decision in tick.decisions
+        if isinstance(decision, DispatchDecision)
+    ]
+
+
+def _finish(db: Database, job_id: str, run_id: str) -> None:
+    """Drive a job to SUCCEEDED without a worker."""
+    store.mark_dispatched(db, job_id, run_id)
+    store.reconcile_transition(db, job_id, to=JobState.SUCCEEDED)
+
+
+def _seed_completed_run(rig: RigEnvironment, db: Database) -> str:
+    """Create a real completed run row (no attempts) in the isolated store."""
+    provenance = mint_run_provenance(rig.repo, "fan-in dependency")
+    now = current_iso_timestamp()
+    db.create_run(
+        Run(
+            id=provenance.run_id,
+            task="fan-in dependency",
+            target_repo=str(rig.repo),
+            base_commit=rig.base_sha,
+            tier=Tier.T1,
+            training_allowed=True,
+            gate_command=rig.gate_command,
+            status=RunStatus.COMPLETED,
+            created_at=now,
+            completed_at=now,
+            project_id=provenance.project_id,
+            project_identity_json=provenance.identity.to_json(),
+            objective_id=provenance.objective_id,
+            config_json=json.dumps({"review_enabled": True}),
+        )
+    )
+    return provenance.run_id
+
+
+def _accepted_dependency(rig: RigEnvironment, db: Database, job_id: str) -> str:
+    """Finish a dependency on a real run row and return that run id."""
+    run_id = _seed_completed_run(rig, db)
+    _finish(db, job_id, run_id)
+    return run_id
+
+
+def _accept(db: Database, run_id: str) -> None:
+    """Record the durable ``run_accepted`` event the ``AcceptEngine`` writes.
+
+    The acceptance boundary itself is exercised end to end through the engine in
+    :func:`test_chain_starts_only_after_the_dependency_is_accepted`.
+    """
+    db.record_event(run_id, "run_accepted", payload={"candidate_sha": "c" * 40})
+
+
+@pytest.mark.packaged_routing_default
+def test_chain_starts_only_after_the_dependency_is_accepted(
+    rig: RigEnvironment,
+) -> None:
+    """Finishing a dependency is not enough; the owner's acceptance releases it."""
+    db = rig.db()
+    dependency = submit_job(db, repo=rig.repo, goal="first step").job
+    dependant = submit_job(
+        db, repo=rig.repo, goal="second step", depends_on=(dependency.job_id,)
+    ).job
+    assert dependant.depends_on == (dependency.job_id,)
+
+    # The scheduler really dispatches the dependency (default launcher).
+    assert _f8_tick(db) == [dependency.job_id]
+    running = get_job(db, dependency.job_id)
+    assert running is not None and running.current_run_id is not None
+    run = rig.wait_for_run(running.current_run_id, timeout=180.0)
+    assert run.status == RunStatus.COMPLETED, run.result_summary
+
+    parked = get_job(db, dependant.job_id)
+    assert parked is not None
+    assert parked.state == JobState.QUEUED
+    assert parked.waiting_reason == WaitingReason.DEPENDENCY
+
+    # One tick reconciles the finished run; the dependant still may not start.
+    assert _f8_tick(db, stub=True) == []
+    finished = get_job(db, dependency.job_id)
+    assert finished is not None and finished.state == JobState.SUCCEEDED
+    still_parked = get_job(db, dependant.job_id)
+    assert still_parked is not None
+    assert still_parked.waiting_reason == WaitingReason.DEPENDENCY
+
+    accepted = AcceptEngine(db=db).accept_run(run.id)
+    assert accepted.accepted is True
+
+    assert _f8_tick(db, stub=True) == [dependant.job_id]
+    started = get_job(db, dependant.job_id)
+    assert started is not None and started.state == JobState.RUNNING
+
+
+@pytest.mark.packaged_routing_default
+def test_dependant_dispatches_on_the_accepted_dependency_landing_sha(
+    rig: RigEnvironment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A dependant's run starts from what the dependency landed, not its own base.
+
+    The submit-time ``base_sha`` is request identity: it records where the plan
+    was when the job was written.  By the time the dependent is eligible the
+    dependency has been accepted and integrated, so the run must be anchored on
+    that landing commit or the worker sees the old tree.
+    """
+    db = rig.db()
+    dependency = submit_job(db, repo=rig.repo, goal="first step").job
+    dependant = submit_job(
+        db, repo=rig.repo, goal="second step", depends_on=(dependency.job_id,)
+    ).job
+    run_id = _accepted_dependency(rig, db, dependency.job_id)
+
+    import subprocess
+
+    subprocess.run(
+        ["git", "-C", str(rig.repo), "commit", "--allow-empty", "-m", "landed"],
+        check=True,
+        capture_output=True,
+    )
+    landing = subprocess.run(
+        ["git", "-C", str(rig.repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert landing != rig.base_sha
+    db.record_event(run_id, "run_accepted", payload={"candidate_sha": landing})
+
+    # The default launcher would spawn a worker; the run row is what records
+    # the base, so a stub supervisor is enough to verify the anchor.
+    monkeypatch.setattr(
+        "saberops.supervisor.RunSupervisor.ensure_running",
+        lambda self, run_id, config: True,
+    )
+    assert _f8_tick(db) == [dependant.job_id]
+    started = get_job(db, dependant.job_id)
+    assert started is not None and started.current_run_id is not None
+    run = db.get_run(started.current_run_id)
+    assert run is not None
+    assert run.base_commit == landing
+
+
+@pytest.mark.packaged_routing_default
+def test_fan_in_waits_for_every_dependency(rig: RigEnvironment) -> None:
+    """A joined job lifts only when the last of its dependencies is accepted."""
+    db = rig.db()
+    first = submit_job(db, repo=rig.repo, goal="first leg").job
+    second = submit_job(db, repo=rig.repo, goal="second leg").job
+    joined = submit_job(
+        db,
+        repo=rig.repo,
+        goal="joined step",
+        depends_on=(first.job_id, second.job_id),
+    ).job
+
+    first_run = _accepted_dependency(rig, db, first.job_id)
+    second_run = _accepted_dependency(rig, db, second.job_id)
+
+    assert _f8_tick(db, stub=True) == []
+    parked = get_job(db, joined.job_id)
+    assert parked is not None
+    assert parked.waiting_reason == WaitingReason.DEPENDENCY
+
+    _accept(db, first_run)
+    assert _f8_tick(db, stub=True) == []
+    waiting_event = [
+        event for event in store.list_events(db, joined.job_id) if event["kind"] == "waiting"
+    ][-1]
+    blockers = json.loads(str(waiting_event["payload_json"]))["details"]["blocked_by"]
+    assert blockers == [second.job_id]
+
+    _accept(db, second_run)
+    assert _f8_tick(db, stub=True) == [joined.job_id]
+    started = get_job(db, joined.job_id)
+    assert started is not None and started.state == JobState.RUNNING
+
+
+@pytest.mark.packaged_routing_default
+def test_independent_jobs_run_in_parallel_beside_a_parked_dependant(
+    rig: RigEnvironment,
+) -> None:
+    """Dependencies never serialise work that does not depend on them."""
+    db = rig.db()
+    dependency = submit_job(db, repo=rig.repo, goal="root").job
+    dependant = submit_job(
+        db, repo=rig.repo, goal="dependent", depends_on=(dependency.job_id,)
+    ).job
+    left = submit_job(db, repo=rig.repo, goal="independent left").job
+    right = submit_job(db, repo=rig.repo, goal="independent right").job
+
+    assert sorted(_f8_tick(db, stub=True)) == sorted(
+        [dependency.job_id, left.job_id, right.job_id]
+    )
+    parked = get_job(db, dependant.job_id)
+    assert parked is not None
+    assert parked.state == JobState.QUEUED
+    assert parked.waiting_reason == WaitingReason.DEPENDENCY
+    registry = build_default_registry(
+        ServerContext(
+            db_path=db.db_path,
+            questions_store=rig.root / "questions.json",
+        )
+    )
+    guidance = registry.call("get_job", {"job_id": dependant.job_id})["guidance"]
+    assert dependency.job_id in guidance
+
+
+@pytest.mark.packaged_routing_default
+@pytest.mark.parametrize(
+    "terminal",
+    [JobState.FAILED, JobState.CANCELLED],
+    ids=["failed-dependency", "cancelled-dependency"],
+)
+def test_failed_or_cancelled_dependency_parks_the_dependant(
+    rig: RigEnvironment, terminal: JobState
+) -> None:
+    """A dependency that can never be accepted parks the dependant for good."""
+    db = rig.db()
+    dependency = submit_job(db, repo=rig.repo, goal="doomed step").job
+    dependant = submit_job(
+        db, repo=rig.repo, goal="blocked step", depends_on=(dependency.job_id,)
+    ).job
+
+    if terminal == JobState.FAILED:
+        store.mark_dispatched(db, dependency.job_id, "run_doomed")
+        store.reconcile_transition(
+            db, dependency.job_id, to=JobState.FAILED, failure_reason=RUN_FAILED
+        )
+    else:
+        cancel_job(db, dependency.job_id, run_canceller=lambda _run_id: False)
+
+    assert _f8_tick(db, stub=True) == []
+    parked = get_job(db, dependant.job_id)
+    assert parked is not None
+    assert parked.state == JobState.QUEUED
+    assert parked.waiting_reason == WaitingReason.DEPENDENCY_FAILED
+
+    # Deterministic and permanent: a later tick repeats the same reason.
+    assert _f8_tick(db, stub=True) == []
+    again = get_job(db, dependant.job_id)
+    assert again is not None
+    assert again.waiting_reason == WaitingReason.DEPENDENCY_FAILED
+
+    registry = build_default_registry(
+        ServerContext(
+            db_path=db.db_path,
+            questions_store=rig.root / "questions.json",
+        )
+    )
+    waited = registry.call(
+        "wait_job", {"job_id": dependant.job_id, "timeout_seconds": 30}
+    )
+    # Waiting cannot help, so the wait returns at once with the reason.
+    assert waited["timed_out"] is False
+    assert waited["outcome"] == "needs_attention"
+    assert waited["reason"] == DEPENDENCY_FAILED_GUIDANCE
+    assert registry.call("get_job", {"job_id": dependant.job_id})["guidance"] == (
+        DEPENDENCY_FAILED_GUIDANCE
+    )
+
+
+@pytest.mark.packaged_routing_default
+def test_dependencies_must_exist_and_cycles_are_refused(rig: RigEnvironment) -> None:
+    """Unknown dependencies and graph cycles never reach the scheduler."""
+    db = rig.db()
+    first = submit_job(db, repo=rig.repo, goal="first").job
+    second = submit_job(db, repo=rig.repo, goal="second", depends_on=(first.job_id,)).job
+
+    with pytest.raises(UnknownDependencyError, match="unknown dependency job"):
+        submit_job(db, repo=rig.repo, goal="bad", depends_on=("not-a-job",))
+
+    # The durable invariant: an edge that would close first -> second -> first
+    # is refused, so no writer can deadlock the queue.
+    with pytest.raises(DependencyCycleError):
+        validate_job_dependencies(db, job_id=first.job_id, depends_on=(second.job_id,))
+    with pytest.raises(DependencyCycleError, match="cannot depend on itself"):
+        validate_job_dependencies(db, job_id=first.job_id, depends_on=(first.job_id,))
+
+    # A job cannot even be constructed as its own dependency.
+    with pytest.raises(ValueError, match="cannot depend on itself"):
+        Job(
+            job_id="looping",
+            idempotency_key=None,
+            caller_id="owner",
+            repo=str(rig.repo),
+            base_ref="HEAD",
+            base_sha=rig.base_sha,
+            goal="loop",
+            acceptance=None,
+            requirements=JobRequirements(),
+            depends_on=("looping",),
+            state=JobState.QUEUED,
+            waiting_reason=WaitingReason.NEW,
+        )
+
+
+@pytest.mark.packaged_routing_default
+def test_dependency_list_is_part_of_the_request_identity(rig: RigEnvironment) -> None:
+    """The same idempotency key with a different dependency list is a conflict."""
+    db = rig.db()
+    dependency = submit_job(db, repo=rig.repo, goal="root").job
+    first = submit_job(
+        db,
+        repo=rig.repo,
+        goal="dependent",
+        depends_on=(dependency.job_id,),
+        idempotency_key="f8-identity",
+    )
+    replay = submit_job(
+        db,
+        repo=rig.repo,
+        goal="dependent",
+        depends_on=(dependency.job_id,),
+        idempotency_key="f8-identity",
+    )
+    assert replay.created is False
+    assert replay.job.job_id == first.job.job_id
+    assert replay.job.depends_on == (dependency.job_id,)
+
+    # Duplicates normalise to the same request, so a replay is still a replay.
+    deduplicated = submit_job(
+        db,
+        repo=rig.repo,
+        goal="dependent",
+        depends_on=(dependency.job_id, dependency.job_id),
+        idempotency_key="f8-identity",
+    )
+    assert deduplicated.job.job_id == first.job.job_id
+
+    other = submit_job(db, repo=rig.repo, goal="other root").job
+    with pytest.raises(IdempotencyConflictError):
+        submit_job(
+            db,
+            repo=rig.repo,
+            goal="dependent",
+            depends_on=(dependency.job_id, other.job_id),
+            idempotency_key="f8-identity",
+        )
+    with pytest.raises(IdempotencyConflictError):
+        submit_job(
+            db,
+            repo=rig.repo,
+            goal="dependent",
+            idempotency_key="f8-identity",
+        )
+
+
+@pytest.mark.packaged_routing_default
+def test_store_from_before_f8_gains_the_column_in_place(rig: RigEnvironment) -> None:
+    """A live store created without ``depends_on_json`` keeps working and upgrades."""
+    db = rig.db()
+    job = submit_job(db, repo=rig.repo, goal="legacy row").job
+    with sqlite3.connect(str(db.db_path)) as conn:
+        conn.execute("ALTER TABLE jobs DROP COLUMN depends_on_json")
+
+    # Reads through a read-only connection tolerate the missing column.
+    read_only = Database(db.db_path, read_only=True)
+    legacy = get_job(read_only, job.job_id)
+    assert legacy is not None
+    assert legacy.depends_on == ()
+
+    # The next writable open adds the column with the fresh-store default.
+    store.ensure_tables(db)
+    with sqlite3.connect(str(db.db_path)) as conn:
+        columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(jobs)")}
+    assert "depends_on_json" in columns
+    upgraded = get_job(db, job.job_id)
+    assert upgraded is not None and upgraded.depends_on == ()
+    # And a new dependency now persists.
+    dependant = submit_job(
+        db, repo=rig.repo, goal="after upgrade", depends_on=(job.job_id,)
+    ).job
+    stored = get_job(db, dependant.job_id)
+    assert stored is not None and stored.depends_on == (job.job_id,)
+
+
+@pytest.mark.packaged_routing_default
+def test_cli_submit_accepts_depends_on(rig: RigEnvironment) -> None:
+    """``orch job submit --depends-on`` reaches the stored job."""
+    db = rig.db()
+    dependency = submit_job(db, repo=rig.repo, goal="cli root").job
+    result = rig.run_cli(
+        "job",
+        "submit",
+        "--repo",
+        str(rig.repo),
+        "--goal",
+        "cli dependent",
+        "--depends-on",
+        dependency.job_id,
+        "--idempotency-key",
+        "f8-cli",
+    )
+    assert result.returncode == 0, result.stderr
+    assert f"Depends on : {dependency.job_id}" in result.stdout
+    stored = [job for job in list_jobs(db) if job.depends_on == (dependency.job_id,)]
+    assert len(stored) == 1
