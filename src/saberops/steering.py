@@ -12,6 +12,8 @@ already running.
 
 from __future__ import annotations
 
+import json
+import re
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -21,14 +23,99 @@ if TYPE_CHECKING:
     from saberops.db import Database
 
 __all__ = [
+    "NOTE_SCOPE_CONFLICT_EVENT",
     "append_steering_section",
+    "note_path_mentions",
     "note_resolution_view",
+    "note_scope_conflicts",
+    "note_scope_notices",
+    "record_note_scope_conflict",
     "record_steering_delivery",
     "render_steering_section",
     "steering_section_for_run",
     "undelivered_note_block_text",
     "undelivered_notes_for_run",
 ]
+
+#: Durable job event recording that one steering note mentioned work outside
+#: the job's declared edit scope.  The event is owner-facing evidence: it never
+#: changes the scope and never blocks the note's delivery.
+NOTE_SCOPE_CONFLICT_EVENT = "note_scope_conflict"
+
+#: A path-looking token in a note: an optional directory prefix plus a name
+#: with a short alphabetic suffix (``tests/test_calc.py``), or a directory
+#: prefix alone (``tests/``).  URLs and absolute paths are filtered out before
+#: this point; a suffix allowlist keeps prose such as ``e.g.`` from matching.
+_NOTE_PATH_RE = re.compile(
+    r"(?<![\w./-])((?:[\w.-]+/)*[\w.-]+\.[A-Za-z][A-Za-z0-9]{0,9})(?![\w./-])"
+    r"|(?<![\w./-])((?:[\w.-]+/)+)(?![\w.-])"
+)
+
+#: File suffixes an owner note may name as a repository path.  The allowlist is
+#: deliberately narrow: an unknown suffix is not evidence, and a missed path is
+#: only a missed notice, never a scope change.
+_NOTE_PATH_SUFFIXES = frozenset(
+    {
+        ".bash",
+        ".c",
+        ".cc",
+        ".cfg",
+        ".cjs",
+        ".cpp",
+        ".css",
+        ".go",
+        ".h",
+        ".hpp",
+        ".html",
+        ".ini",
+        ".j2",
+        ".java",
+        ".jinja",
+        ".js",
+        ".json",
+        ".jsonl",
+        ".jsx",
+        ".kt",
+        ".lock",
+        ".lua",
+        ".md",
+        ".mjs",
+        ".php",
+        ".pl",
+        ".py",
+        ".pyi",
+        ".rb",
+        ".rs",
+        ".rst",
+        ".sh",
+        ".sql",
+        ".swift",
+        ".toml",
+        ".ts",
+        ".tsx",
+        ".txt",
+        ".yaml",
+        ".yml",
+        ".zsh",
+    }
+)
+
+#: Sentence cues that mark a path as something to leave alone rather than a
+#: requested edit.  A negated sentence is skipped whole, so a note that says
+#: "do not change tests/" never raises a false scope notice.
+_NOTE_NEGATION_CUES = (
+    "do not",
+    "don't",
+    "must not",
+    "never",
+    "without",
+    "avoid",
+    "leave alone",
+    "not touch",
+    "no changes to",
+    "out of scope",
+    "outside the scope",
+)
 
 _STEERING_BANNER = (
     "[STEERING NOTES]\n"
@@ -111,6 +198,125 @@ def undelivered_notes_for_run(
     if job is None:
         return ()
     return tuple(pending_steering_notes_for_job(db, job.job_id))
+
+
+def note_path_mentions(body: str) -> tuple[str, ...]:
+    """Repository-relative paths an owner note names (deterministic, read-only).
+
+    Only path-shaped tokens with a known source suffix or a directory prefix
+    count.  A sentence that says to leave something alone is skipped whole, so
+    the evidence is conservative: an unrecognized note yields no mention, never
+    a guessed one.
+    """
+    from saberops.gate_scope import GateScopeError, normalize_path
+
+    mentions: list[str] = []
+    for sentence in re.split(r"(?<=[.!?;])\s+|\n+", body or ""):
+        lowered = sentence.lower()
+        if "://" in sentence or any(cue in lowered for cue in _NOTE_NEGATION_CUES):
+            continue
+        for match in _NOTE_PATH_RE.finditer(sentence):
+            raw = (match.group(1) or match.group(2) or "").strip()
+            if not raw or raw.startswith(("/", "~", "-")):
+                continue
+            if match.group(1) is not None:
+                suffix = "." + raw.rsplit(".", 1)[-1].lower()
+                if suffix not in _NOTE_PATH_SUFFIXES:
+                    continue
+            try:
+                normalized = normalize_path(raw)
+            except GateScopeError:
+                continue
+            if normalized not in mentions:
+                mentions.append(normalized)
+    return tuple(mentions)
+
+
+def note_scope_conflicts(
+    body: str, declared_scope: Sequence[str]
+) -> tuple[str, ...]:
+    """Paths the note names outside the job's declared edit scope.
+
+    ``declared_scope`` is the plan lane's ``owns`` list -- the only reliable
+    edit-scope signal a job carries.  An ordinary job with no declaration has
+    no scope evidence, so its notes behave exactly as before.
+    """
+    scope = tuple(entry for entry in declared_scope if str(entry).strip())
+    if not scope:
+        return ()
+    mentions = note_path_mentions(body)
+    if not mentions:
+        return ()
+    from saberops.gate_scope import GateScopeError, check_write_scope
+
+    try:
+        check = check_write_scope(mentions, scope)
+    except GateScopeError:
+        return ()
+    return check.out_of_scope
+
+
+def _scope_notice_detail(
+    note_id: int, paths: Sequence[str], declared_scope: Sequence[str]
+) -> str:
+    return (
+        f"Steering note {note_id} mentions {', '.join(paths)} outside this job's "
+        f"declared edit scope ({', '.join(declared_scope)}). The note is delivered "
+        "unchanged and SaberOps did not widen the scope. To allow that work, widen "
+        "the lane's owns through an owner-approved plan revision; otherwise the "
+        "worker may leave it undone."
+    )
+
+
+def record_note_scope_conflict(
+    db: Any, job: Any, note: SteeringNote, *, now: Any = None
+) -> dict[str, Any] | None:
+    """Record one durable owner notice when a note names out-of-scope paths.
+
+    Called once when the note is recorded, so reject, redirect, resume and a
+    plain ``note_job`` all surface the conflict before the next attempt starts.
+    Nothing here changes the edit scope or the note body: this is evidence only.
+    """
+    from saberops.jobs.store import append_event
+    from saberops.plan_runner import lane_touches_for_job
+
+    declared = lane_touches_for_job(db, job.job_id)
+    conflicts = note_scope_conflicts(note.body, declared)
+    if not conflicts:
+        return None
+    payload: dict[str, Any] = {
+        "note_id": note.note_id,
+        "paths": list(conflicts),
+        "declared_scope": list(declared),
+        "detail": _scope_notice_detail(note.note_id, conflicts, declared),
+    }
+    append_event(db, job.job_id, NOTE_SCOPE_CONFLICT_EVENT, payload, now=now)
+    return payload
+
+
+def note_scope_notices(db: Any, job_id: str) -> tuple[dict[str, Any], ...]:
+    """Every durable out-of-scope note notice recorded on a job (read-only)."""
+    from saberops.jobs.store import list_events
+
+    notices: list[dict[str, Any]] = []
+    for event in list_events(db, job_id):
+        if event.get("kind") != NOTE_SCOPE_CONFLICT_EVENT:
+            continue
+        raw = event.get("payload_json")
+        try:
+            payload = json.loads(raw) if raw else {}
+        except (TypeError, ValueError):
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        notices.append(
+            {
+                **payload,
+                "seq": event.get("seq"),
+                "at": event.get("at"),
+            }
+        )
+    return tuple(notices)
 
 
 def undelivered_note_block_text(job_id: str, notes: tuple[SteeringNote, ...]) -> str:

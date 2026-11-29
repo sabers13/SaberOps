@@ -587,7 +587,15 @@ def note_job(
         raise ValueError(
             f"job {job_id} is {job.state.value}; no worker attempt remains to deliver a note"
         )
-    return store.insert_steering_note(db, job_id, text, now=now)
+    note = store.insert_steering_note(db, job_id, text, now=now)
+    # A note that names paths outside this job's declared edit scope is still
+    # delivered unchanged; the conflict becomes an owner-facing job notice so
+    # the requested work is never silently dropped and the scope never widens
+    # on its own (N20).
+    from saberops.steering import record_note_scope_conflict
+
+    record_note_scope_conflict(db, job, note, now=now)
+    return note
 
 
 def steering_notes(db: Any, job_id: str) -> tuple[SteeringNote, ...]:
@@ -1424,12 +1432,20 @@ def owner_action_view(db: Any, job: Job) -> dict[str, Any]:
     """
     from saberops.accept import AcceptEngine
     from saberops.candidate_lifecycle import project_candidate_state
+    from saberops.steering import note_scope_notices
 
+    job_id = getattr(job, "job_id", None)
     view: dict[str, Any] = {
         "run_id": None,
         "candidate_sha": None,
         "candidate_state": None,
         "owner_action": None,
+        # A note may ask for work outside the job's declared edit scope.  The
+        # next owner action carries that fact so the owner can widen the scope
+        # deliberately or keep it; the engine never widens it on its own.
+        "scope_notices": (
+            list(note_scope_notices(db, job_id)) if job_id else []
+        ),
     }
     engine = AcceptEngine(db)
     for run_id in reversed(job.run_ids):
@@ -1684,6 +1700,11 @@ def job_status_view(db: Any, job: Job) -> dict[str, Any]:
     if report is not None:
         view["report"] = report
     view["steering_notes"] = [note.to_dict() for note in steering_notes(db, job.job_id)]
+    # An out-of-scope note request is part of the job record: every reader of
+    # this projection (get_job, catch_up, tail, wait) states the same notice.
+    from saberops.steering import note_scope_notices
+
+    view["scope_notices"] = [dict(notice) for notice in note_scope_notices(db, job.job_id)]
     # Advisor route, calls and advice share one read-only projection with
     # get_job, tail_job and catch_up, so every surface states the same record.
     try:

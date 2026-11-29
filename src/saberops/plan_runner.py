@@ -122,6 +122,7 @@ __all__ = [
     "lane_digest",
     "lane_refresh_failure",
     "lane_run",
+    "lane_touches_for_job",
     "lane_touches_for_run",
     "latest_lane_refresh_event",
     "list_active_plans",
@@ -875,11 +876,20 @@ def lane_touches_for_run(db: Any, run_id: str) -> tuple[str, ...]:
     job = store.find_job_for_run(db, run_id)
     if job is None:
         return ()
+    return lane_touches_for_job(db, job.job_id)
+
+
+def lane_touches_for_job(db: Any, job_id: str) -> tuple[str, ...]:
+    """The declared ``owns`` of the plan lane linked to ``job_id``, if any.
+
+    The job-level form of :func:`lane_touches_for_run`: a queued lane job has
+    no run yet, but its declaration is already part of the plan record.
+    """
     ensure_plan_tables(db)
     with _owner_conn(db) as conn:
         row = conn.execute(
             "SELECT plan_id, lane_id FROM plan_lanes WHERE job_id = ?",
-            (job.job_id,),
+            (job_id,),
         ).fetchone()
     if row is None:
         return ()

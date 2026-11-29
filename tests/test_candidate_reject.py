@@ -46,7 +46,14 @@ from saberops.capacity.loop import run_scheduler_loop
 from saberops.cli import main
 from saberops.db import Database
 from saberops.jobs.models import JobState
-from saberops.jobs.service import get_job, note_job, steering_notes, submit_job
+from saberops.jobs.service import (
+    get_job,
+    job_status_view,
+    note_job,
+    owner_action_view,
+    steering_notes,
+    submit_job,
+)
 from saberops.mcp.errors import ToolError
 from saberops.mcp.evidence import EvidenceRoots
 from saberops.mcp.lease import OrchestratorLease
@@ -70,6 +77,7 @@ from saberops.models import (
     Tier,
 )
 from saberops.paths import owner_state_dir
+from saberops.plan_runner import lane_touches_for_run, submit_plan_file
 from saberops.service import OrchestratorService
 
 _CREATED = "2026-09-24T10:00:00+00:00"
@@ -647,6 +655,83 @@ def _succeed_job(rig: RigEnvironment, goal: str) -> tuple[Database, Any, Run]:
     return db, job, run
 
 
+def _rig_git(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+def _succeed_lane_job(
+    rig: RigEnvironment, owns: tuple[str, ...]
+) -> tuple[Database, Any, Run]:
+    """Activate one plan lane, run its job with the fake worker, and settle it."""
+    (rig.repo / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    _rig_git(rig.repo, "add", "calc.py")
+    plan = "\n".join(
+        [
+            "# SaberOps plan: n20",
+            "",
+            "```plan",
+            json.dumps({"format": "saberops-plan/1", "plan_id": "n20", "base": "main"}),
+            "```",
+            "",
+            "## Wave 0",
+            "",
+            "### A. Add add()",
+            "",
+            "- **Why:** the plan needs this lane",
+            "- **Do:** implement add",
+            "- **Out of scope:** none",
+            "- **Done when:**",
+            "  - the change is checked",
+            "- **Needs:** none",
+            "",
+            "```plan",
+            json.dumps(
+                {
+                    "id": "A",
+                    "wave": "0",
+                    "depends_on": [],
+                    "run": "job",
+                    "size": "S",
+                    "effort": "low",
+                    "owns": list(owns),
+                },
+                sort_keys=True,
+            ),
+            "```",
+            "",
+        ]
+    )
+    plan_path = rig.repo / "PLAN.md"
+    plan_path.write_text(plan, encoding="utf-8")
+    _rig_git(rig.repo, "add", "PLAN.md")
+    _rig_git(rig.repo, "commit", "-m", "plan: n20 lane")
+
+    db = rig.db()
+    submitted = submit_plan_file(
+        db, repo=rig.repo, plan_path=plan_path, owner_initiated=True
+    )
+    lane = submitted.lanes[0]
+    assert lane.job_id is not None
+    readiness = ReadinessService.for_owner_state(owner_state_dir())
+    rig.set_worker_mode("commit", target_file="calc.py")
+    tick = run_scheduler_loop(db, once=True, readiness_service=readiness)
+    assert tick is not None and tick.dispatched == 1
+
+    job = get_job(db, lane.job_id)
+    assert job is not None and job.current_run_id is not None
+    run = rig.wait_for_run(job.current_run_id, timeout=90.0)
+    assert run.status.value == "COMPLETED", run.result_summary
+    run_scheduler_loop(db, once=True, readiness_service=readiness)
+    job = get_job(db, lane.job_id)
+    assert job is not None and job.state is JobState.SUCCEEDED
+    return db, job, run
+
+
 def _registry(rig: RigEnvironment) -> Any:
     db = rig.db()
     lease = OrchestratorLease(rig.root / "h50-lease.json", holder="h50-test", pid=1)
@@ -791,3 +876,83 @@ def test_reject_refuses_an_already_accepted_candidate(rig: RigEnvironment) -> No
     assert projection.state is CandidateState.ACCEPTED
     unchanged = get_job(db, job.job_id)
     assert unchanged is not None and unchanged.current_run_id == source.id
+
+
+@pytest.mark.packaged_routing_default
+def test_out_of_scope_note_is_surfaced_not_dropped(
+    rig: RigEnvironment, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """N20: a note naming paths outside the lane's owns becomes an owner notice.
+
+    Closest existing test: ``test_mcp_reject_delivers_the_note_and_the_job_finishes``.
+    It cannot cover this because its job has no declared edit scope, so no
+    out-of-scope request can exist; this test needs a plan-lane job whose
+    ``owns`` is exactly ``calc.py``.
+    """
+    db, job, source = _succeed_lane_job(rig, ("calc.py",))
+    prompt_log = rig.root / "n20-out-of-scope-prompts.jsonl"
+    rig.set_worker_mode("commit", target_file="calc.py", prompt_log=prompt_log)
+
+    note = "Also cover add() with a test in `tests/test_calc.py`."
+    payload = _registry(rig).call(
+        "reject_candidate", {"job_id": job.job_id, "note": note}
+    )
+
+    successor = payload["run_id"]
+    assert payload["rejected_sha"] == project_candidate_state(db, source.id).candidate_sha
+    assert project_candidate_state(db, source.id).state is CandidateState.REJECTED
+
+    current = get_job(db, job.job_id)
+    assert current is not None and current.current_run_id == successor
+    notices = job_status_view(db, current)["scope_notices"]
+    assert len(notices) == 1
+    assert notices[0]["note_id"] == steering_notes(db, job.job_id)[0].note_id
+    assert notices[0]["paths"] == ["tests/test_calc.py"]
+    assert notices[0]["declared_scope"] == ["calc.py"]
+    assert "did not widen the scope" in notices[0]["detail"]
+    # The next owner action carries the same notice; it never widens the scope.
+    assert [n["paths"] for n in owner_action_view(db, current)["scope_notices"]] == [
+        ["tests/test_calc.py"]
+    ]
+    assert lane_touches_for_run(db, successor) == ("calc.py",)
+
+    assert main(["job", "get", job.job_id]) == 0
+    out = capsys.readouterr().out
+    assert "Notice" in out and "tests/test_calc.py" in out
+
+    run = rig.wait_for_run(successor, timeout=90.0)
+    assert run.status.value == "COMPLETED", run.result_summary
+    delivered = steering_notes(db, job.job_id)[0]
+    assert delivered.body == note and delivered.delivered is True
+    assert delivered.delivered_run_id == successor
+
+
+@pytest.mark.packaged_routing_default
+def test_in_scope_note_behaves_as_before(rig: RigEnvironment) -> None:
+    """N20: a note inside the lane's owns raises no notice and delivers normally.
+
+    Closest existing test: ``test_mcp_reject_delivers_the_note_and_the_job_finishes``;
+    it cannot prove the no-notice case for a scoped lane, so this test runs the
+    same flow with ``owns: calc.py`` and an in-scope path.
+    """
+    db, job, source = _succeed_lane_job(rig, ("calc.py",))
+    rig.set_worker_mode("commit", target_file="calc.py")
+
+    note = "Update `calc.py` so add() also returns floats unchanged."
+    payload = _registry(rig).call(
+        "reject_candidate", {"job_id": job.job_id, "note": note}
+    )
+
+    successor = payload["run_id"]
+    run = rig.wait_for_run(successor, timeout=90.0)
+    assert run.status.value == "COMPLETED", run.result_summary
+
+    current = get_job(db, job.job_id)
+    assert current is not None
+    assert job_status_view(db, current)["scope_notices"] == []
+    assert owner_action_view(db, current)["scope_notices"] == []
+    delivered = steering_notes(db, job.job_id)
+    assert [item.body for item in delivered] == [note]
+    assert delivered[0].delivered is True and delivered[0].delivered_run_id == successor
+    assert lane_touches_for_run(db, successor) == ("calc.py",)
+    assert project_candidate_state(db, source.id).state is CandidateState.REJECTED

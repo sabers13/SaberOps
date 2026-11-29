@@ -806,6 +806,10 @@ def _job_result(db: Any, job: Any) -> dict[str, Any]:
         "candidate_state": owner_view["candidate_state"],
         "diff": None,
         "owner_action": owner_view["owner_action"],
+        # The next owner action carries any note whose requested paths lie
+        # outside the job's declared edit scope, so the owner decides whether
+        # to widen it; applying the command never changes the scope.
+        "scope_notices": owner_view.get("scope_notices") or [],
         "worker": _chosen_worker(db, job),
         "report": report,
         "review": review_refusal_view(db, job),
@@ -1145,6 +1149,31 @@ def _catch_up_steering_notes(db: Any, job: Any) -> list[dict[str, Any]]:
 
 
 def _catch_up_next_action(
+    job: Any,
+    view: Mapping[str, Any],
+    result: Mapping[str, Any],
+    projection: Any,
+    questions: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """The one next action, with any out-of-scope note notice in its detail."""
+    action = _catch_up_next_action_base(job, view, result, projection, questions)
+    notices = view.get("scope_notices") or []
+    details = [
+        str(notice.get("detail"))
+        for notice in notices
+        if isinstance(notice, Mapping) and notice.get("detail")
+    ]
+    if not details:
+        return action
+    detail = str(action.get("detail") or "")
+    return {
+        **action,
+        "detail": " ".join([*details, detail]).strip(),
+        "scope_notices": list(notices),
+    }
+
+
+def _catch_up_next_action_base(
     job: Any,
     view: Mapping[str, Any],
     result: Mapping[str, Any],

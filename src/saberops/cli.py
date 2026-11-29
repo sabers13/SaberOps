@@ -7699,6 +7699,8 @@ def handle_job_get(args: argparse.Namespace) -> int:
             else "pending"
         )
         print(f"Note {note.note_id}  : [{status}] {note.body}")
+    for notice in owner.get("scope_notices") or ():
+        print(f"Notice     : {notice.get('detail') or notice}")
     return 0
 
 
