@@ -201,6 +201,11 @@ rendered result, including relevant narrow/wide widths, focus and interactive st
 and both existing themes for shared style changes. Report unavailable browser
 inspection as unverified, never as visual acceptance.
 
+Test list first: search for the tests that already cover each criterion before
+planning any. Then, for each test you'll add, find the closest existing test and
+extend it where it already sets up the case. A new test names that closest test
+and why it cannot be extended.
+
 For engineering (non-presentation) work there is a per-task gate that runs only the
 tests the diff affects:
 
