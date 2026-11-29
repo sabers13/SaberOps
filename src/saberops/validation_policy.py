@@ -38,7 +38,7 @@ WORKER_INSTRUCTIONS_MARKER = "[HOW TO WORK]"
 
 #: The main skill and this section are the only guidance the planner governs;
 #: both are bounded by tests.
-MAX_WORKER_INSTRUCTION_LINES = 16
+MAX_WORKER_INSTRUCTION_LINES = 20
 
 WORKER_INSTRUCTIONS = (
     "[HOW TO WORK]\n"
@@ -56,7 +56,11 @@ WORKER_INSTRUCTIONS = (
     "6. End your final report with three lines: what you skipped, what you did not\n"
     "   check, and the risks.\n"
     "7. Add nothing without a caller: no unused function, parameter, option or\n"
-    "   alias; reuse the existing helper and name it in your report."
+    "   alias; reuse the existing helper and name it in your report.\n"
+    "8. Test list first: before planning tests, find the existing tests that\n"
+    "   already cover each acceptance criterion; extend the closest one where it\n"
+    "   already sets up the case. A new test names that closest test, and why it\n"
+    "   cannot be extended, in your report."
 )
 
 

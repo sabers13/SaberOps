@@ -2,6 +2,7 @@
 
 - **Status:** Accepted. Implemented in phase 1.1 lane H12.
 - **Date:** 2026-11-24
+- **Updated:** 2026-11-29 (test list rule and extension evidence; owner-approved)
 - **Decider:** Saber (owner). Phase 1.1 plan, owner's words 2026-11-22
   ("shouldnt we add skills to saberops like firstmate?") and the recorded
   answers Q1-Q15
@@ -66,20 +67,31 @@ quota, isolation and pause; a skill that disagrees with the engine loses.
    `catch_up` says when a new session needs it. `propose_config_change` says
    when to propose and that it applies nothing.
 5. **The engine generates the worker instructions, build role only.** Every
-   build attempt gets a bounded `[HOW TO WORK]` section (about 15 lines): the
+   build attempt gets a bounded `[HOW TO WORK]` section (about 20 lines): the
    smallest complete change ladder, the "never cut" line (validation at trust
    boundaries, data-loss handling, security, accessibility), surgical edits
    that mention unrelated dead code instead of deleting it, the optional
    `shortcut: <limit>, <when to upgrade>` comment, checking each repair finding
    against the code before changing anything with any disagreement in the
    report, and a final report that ends with what was skipped, what was not
-   checked, and the risks. Scouts keep their own section and do not receive it.
+   checked, and the risks. It also carries the test list rule: find the existing
+   tests that already cover each acceptance criterion before planning tests,
+   extend the closest existing test where it already sets up the case, and a new
+   test names that closest test and why it cannot be extended in the worker
+   report. Scouts keep their own section and do not receive it.
    The generated `saberops-worker` definition carries the same build rules and
    the heartbeat rules.
 6. **Reviewer and advisor instructions stay fixed** (ADR-0053, ADR-0055,
    ADR-0057). The reviewer already receives the worker's bounded final report;
    the worker instructions make its last lines the risk evidence, so H4 passes
    it through unchanged.
+7. **Retirement evidence separates extension from weakening.** A rewritten
+   existing test whose diff removes no `assert` line is reported as *extended*;
+   only a rewrite that removes an assertion line stays "possible weakening".
+   The evidence also lists every test the diff adds, marks a test file that is
+   new, and says each added test must name its closest existing test and why it
+   cannot be extended in the worker report. `check_test_retirement` keeps its
+   own block/allow semantics unchanged.
 
 ## 3. Authoring
 
@@ -94,6 +106,9 @@ mechanical contract (install, remove, ownership, size, named tools) and
 
 - The main skill no longer names every tool; the H36 contract checks the guide
   and the skill set together, and every tool a skill names must exist.
+- Extension reads as extension in review evidence, and every added test is
+  listed with the reminder to name its closest existing test, so the cheapest
+  correct test move is also the one the evidence rewards.
 - The full guide remains the single source of depth, so a skill edit cannot
   fork the workflow.
 - A missing worker section, a scout receiving it, or a skill naming a removed

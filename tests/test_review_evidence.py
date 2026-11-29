@@ -216,6 +216,8 @@ def test_retirement_suppressions_and_catch_alls_are_engine_evidence(
     assert "deleted tests: test_app.py::test_greet" in evidence
     assert "outside the lane's declared area" in evidence
     assert "test_app.py" in evidence
+    assert "added tests (each must name its closest existing test" in evidence
+    assert "test_new.py::test_greet (new test file test_new.py)" in evidence
     assert "new skip/xfail markers" in evidence
     assert "new suppression comments: app.py:" in evidence
     assert "new catch-all exception handlers: app.py:" in evidence
@@ -238,6 +240,7 @@ def test_empty_owns_is_no_scope_evidence_and_never_a_block(tmp_path: Path) -> No
 
 
 def test_an_ordinary_fix_that_edits_a_test_is_only_evidence(tmp_path: Path) -> None:
+    """Covers: H41 and the test-list rule (extension reads as extension)."""
     repo, base = _repo(tmp_path)
     (repo / "test_app.py").write_text(
         "from app import greet\n\n\ndef test_greet() -> None:\n"
@@ -260,6 +263,27 @@ def test_an_ordinary_fix_that_edits_a_test_is_only_evidence(tmp_path: Path) -> N
 
     assert "rewritten test bodies" in evidence
     assert "test_app.py::test_greet" in evidence
+
+    after_rewrite = _git(repo, "rev-parse", "HEAD").strip()
+    (repo / "test_app.py").write_text(
+        "from app import greet\n\n\ndef test_greet() -> None:\n"
+        '    assert greet("Ada") == "hello Ada"\n'
+        '    assert greet("Bob") == "hello Bob"\n',
+        encoding="utf-8",
+    )
+    _commit(repo)
+
+    extended = build_review_evidence(
+        worktree=repo,
+        base_commit=after_rewrite,
+        task="Cover another name.",
+        clauses=("The greeting works for Bob.",),
+        touches=("test_app.py",),
+    )
+
+    assert "extended test bodies (no assert line removed)" in extended
+    assert "test_app.py::test_greet" in extended
+    assert "rewritten test bodies" not in extended
 
 
 # ---------------------------------------------------------------------------

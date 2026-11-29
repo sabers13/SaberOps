@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import ast
 import importlib.util
 import json
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
 from types import ModuleType
 
 import pytest
+import size_budget
+
+from saberops._gate_tools import gate_tools
 
 
 def load_tools() -> ModuleType:
@@ -1573,3 +1578,192 @@ def test_all_slow_selection_skips_pytest_without_failing_the_guard(
     code = runner.run_checks("HEAD", [])  # type: ignore[attr-defined]
     assert code == 0
     assert calls == []
+
+
+# ---------------------------------------------------------------------------
+# --- folded from tests/test_h29_harness_contract.py (H29) ---
+# ---------------------------------------------------------------------------
+
+def _starved_ledger(tmp_path: Path) -> gate_tools.MemoryLedger:
+    """A ledger that sees no free host memory at all."""
+    return gate_tools.MemoryLedger(
+        tmp_path / "ledger",
+        cold_start_peak_bytes=4 * gate_tools.GB,
+        available_memory_fn=lambda: 0,
+        pressure_fn=lambda: gate_tools.MemoryPressure(0.0, 0.0),
+    )
+
+
+def test_ordinary_tests_admit_without_the_host_guard(tmp_path: Path) -> None:
+    assert gate_tools.memory_guard_enabled() is False
+    # No budget at all: with the guard on, this raises MEMORY_BUDGET_TIMEOUT
+    # instead of granting (wait=0 makes the failure immediate, never a hang).
+    with _starved_ledger(tmp_path).acquire("full", "full", wait=0.0):
+        pass
+
+
+@pytest.mark.memory_guard
+def test_the_guards_own_tests_re_enable_it(tmp_path: Path) -> None:
+    assert gate_tools.memory_guard_enabled() is True
+    with pytest.raises(TimeoutError, match="MEMORY_BUDGET_TIMEOUT"):
+        with _starved_ledger(tmp_path).acquire("full", "full", wait=0.0):
+            pytest.fail("admitted with no budget while the guard is on")
+
+
+# ---------------------------------------------------------------------------
+# --- folded from tests/test_h34_size_check.py (H34) ---
+# ---------------------------------------------------------------------------
+
+REPO = Path(__file__).resolve().parents[1]
+
+
+SCRIPT = REPO / "scripts" / "size_budget.py"
+
+
+BUDGET = REPO / "scripts" / "size_budget.json"
+
+
+FIXTURE_MODULE = '''"""Module docstring.
+
+More prose with a # noqa marker that is not a comment.
+"""
+# A plain comment; comments have no limit.
+import os
+
+
+def read(value: int) -> str:
+    """Return text.
+
+    A docstring mentioning # noqa is still a docstring.
+    """
+    text = """multi
+line data"""
+    marker = "# noqa"
+    "bare data"
+    if value:  # noqa: E501
+        return f"{value}"  # type: ignore[return-value]
+    return text + marker
+'''
+
+
+def _tree(root: Path) -> Path:
+    module = root / "src" / "pkg" / "mod.py"
+    module.parent.mkdir(parents=True)
+    module.write_text(FIXTURE_MODULE, encoding="utf-8")
+    return module
+
+
+def _run(root: Path, budget: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            *args,
+            "--root",
+            str(root),
+            "--budget",
+            str(budget),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_a_line_counts_only_when_it_carries_code(tmp_path: Path) -> None:
+    """Covers: docstrings, string content, blank lines and plain comments are free."""
+    module = _tree(tmp_path)
+    assert size_budget.count_file(module) == size_budget.Counts(
+        logic_lines=7, suppression_comments=2
+    )
+
+
+def test_growth_past_the_recorded_number_fails(tmp_path: Path) -> None:
+    """Covers: H34 done-when (a growing change fails without an updated number)."""
+    _tree(tmp_path)
+    budget = tmp_path / "budget.json"
+    budget.write_text(
+        json.dumps(
+            {"logic_lines": 6, "suppression_comments": 1, "reason": "older tree"}
+        ),
+        encoding="utf-8",
+    )
+    result = _run(tmp_path, budget, "--check")
+    assert result.returncode == 1
+    assert "exceed the recorded" in result.stderr
+
+
+def test_updated_number_with_a_reason_passes(tmp_path: Path) -> None:
+    """Covers: H34 done-when (the update plus a one-line reason passes)."""
+    _tree(tmp_path)
+    budget = tmp_path / "budget.json"
+    written = _run(tmp_path, budget, "--write", "--reason", "adds the read helper")
+    assert written.returncode == 0, written.stderr
+    payload = json.loads(budget.read_text(encoding="utf-8"))
+    assert payload == {
+        "logic_lines": 7,
+        "suppression_comments": 2,
+        "reason": "adds the read helper",
+    }
+    result = _run(tmp_path, budget, "--check")
+    assert result.returncode == 0, result.stderr
+    assert "within budget" in result.stdout
+
+
+def test_write_without_a_reason_is_refused(tmp_path: Path) -> None:
+    """Covers: an update without a reason is not a valid update."""
+    _tree(tmp_path)
+    result = _run(tmp_path, tmp_path / "budget.json", "--write")
+    assert result.returncode == 2
+    assert "one-line --reason" in result.stderr
+
+
+def test_budget_reason_must_be_one_line(tmp_path: Path) -> None:
+    """Covers: the recorded reason is one line, never a narrative."""
+    _tree(tmp_path)
+    budget = tmp_path / "budget.json"
+    budget.write_text(
+        json.dumps(
+            {"logic_lines": 7, "suppression_comments": 2, "reason": "two\nlines"}
+        ),
+        encoding="utf-8",
+    )
+    result = _run(tmp_path, budget, "--check")
+    assert result.returncode == 2
+    assert "one non-empty line" in result.stderr
+
+
+@pytest.mark.serial
+def test_current_tree_is_within_the_recorded_budget_and_counts_under_a_second() -> None:
+    """Covers: the recorded post-phase-1.1 numbers and the sub-second budget.
+
+    Process time measures the check's own work.  Wall time inside a parallel
+    xdist run also measures the xdist crowd; the check on its own (including
+    interpreter startup) is measured in the ADR and the lane notes.
+    """
+    budget = size_budget.load_budget(BUDGET)
+    timings: list[float] = []
+    counts = size_budget.Counts(0, 0)
+    for _ in range(3):
+        started = time.process_time()
+        counts = size_budget.count_tree(REPO)
+        timings.append(time.process_time() - started)
+    assert counts.logic_lines <= budget.logic_lines
+    assert counts.suppression_comments <= budget.suppression_comments
+    assert min(timings) < 1.0
+
+
+def test_gate_runs_the_size_check() -> None:
+    """Covers: the check is wired into the shared ruff/mypy/pytest gate runner."""
+    tree = ast.parse((REPO / "scripts" / "gate_tools.py").read_text(encoding="utf-8"))
+    run_checks = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "run_checks"
+    )
+    literals = {
+        node.value
+        for node in ast.walk(run_checks)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    }
+    assert "scripts/size_budget.py" in literals
