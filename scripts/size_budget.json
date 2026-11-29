@@ -1,5 +1,5 @@
 {
-  "logic_lines": 186468,
+  "logic_lines": 187857,
   "suppression_comments": 383,
-  "reason": "R1 review-binding seam: one module replaces the duplicated candidate-review predicate"
+  "reason": "R3 batch records and deterministic stacker: merge_queue records, stacker, explicit orch batch verb, and their tests"
 }

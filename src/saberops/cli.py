@@ -1239,6 +1239,55 @@ def build_parser() -> argparse.ArgumentParser:
         "--project", type=str, default=None, help="Project whose active plan to update."
     )
     plan_file_auto_refresh.add_argument("--json", action="store_true", help="JSON output")
+    batch_parser = subparsers.add_parser(
+        "batch",
+        help="Stack several reviewed lanes into one combined candidate (no gate, no accept).",
+    )
+    batch_sub = batch_parser.add_subparsers(dest="batch_command", required=True)
+    batch_create = batch_sub.add_parser(
+        "create",
+        help="Record a batch of completed lane candidates on one base (owner only).",
+    )
+    batch_create.add_argument(
+        "--repo", type=str, default=".", help="Target Git repository (default: .)."
+    )
+    batch_create.add_argument(
+        "--base",
+        type=str,
+        default=None,
+        help="Base SHA all members descend from (default: the target's current HEAD).",
+    )
+    batch_create.add_argument(
+        "--target-branch",
+        type=str,
+        default=None,
+        help="Target branch the batch would land on (default: the checked-out branch).",
+    )
+    batch_create.add_argument(
+        "--member",
+        action="append",
+        required=True,
+        metavar="RUN_ID[:LANE_ID]",
+        help=(
+            "One completed run's candidate; repeat for every member (at least 3). "
+            "The lane id defaults to the run's plan lane, else its job, else the run id."
+        ),
+    )
+    batch_create.add_argument(
+        "--project", type=str, default=None, help="Stable project id (default: derived)."
+    )
+    batch_create.add_argument(
+        "--plan", type=str, default=None, help="Optional plan id this batch belongs to."
+    )
+    batch_create.add_argument("--db", type=str, default=None, help="Path to SQLite database.")
+    batch_create.add_argument("--json", action="store_true", help="JSON output")
+    batch_stack = batch_sub.add_parser(
+        "stack",
+        help="Stack the batch's candidates deterministically (no gate, no accept).",
+    )
+    batch_stack.add_argument("batch_id", type=str, help="Batch identifier.")
+    batch_stack.add_argument("--db", type=str, default=None, help="Path to SQLite database.")
+    batch_stack.add_argument("--json", action="store_true", help="JSON output")
     handoff_parser = subparsers.add_parser(
         "handoff", help="Deprecated alias of `orch status <run-id>`; shows the latest handoff."
     )
@@ -4309,6 +4358,162 @@ def handle_plan_file_auto_refresh(args: argparse.Namespace) -> int:
             "`orch refresh <run>` command for each stale candidate"
         )
     return 0
+
+
+def _batch_member_from_run(db: Database, spec: str) -> Any:
+    """Resolve one ``RUN_ID[:LANE_ID]`` batch member from its completed run."""
+    from saberops.accept import _select_final_candidate
+    from saberops.jobs import store
+    from saberops.merge_queue import (
+        BatchMemberRequest,
+        MergeQueueError,
+        lane_for_run,
+    )
+    from saberops.plan_runner import run_store
+
+    run_id, _, explicit_lane = spec.partition(":")
+    run_id = run_id.strip()
+    if not run_id:
+        raise MergeQueueError("every --member needs a run id")
+    run_db = run_store(db, run_id)
+    run = run_db.get_run(run_id)
+    if run is None:
+        raise MergeQueueError(f"unknown run {run_id!r}")
+    if run.status != RunStatus.COMPLETED:
+        raise MergeQueueError(
+            f"run {run_id} is {run.status.value.lower()}; only a completed "
+            "run has a candidate to batch"
+        )
+    attempt = _select_final_candidate(run_db.get_attempts_for_run(run_id))
+    if attempt is None or attempt.commit_sha is None:
+        raise MergeQueueError(f"run {run_id} has no successful candidate")
+    job = store.find_job_for_run(db, run_id)
+    job_id = job.job_id if job is not None else None
+    lane_id = (
+        explicit_lane.strip()
+        or lane_for_run(db, run_id, job_id=job_id)
+        or job_id
+        or run_id
+    )
+    return BatchMemberRequest(
+        lane_id=lane_id,
+        run_id=run_id,
+        candidate_sha=attempt.commit_sha,
+        job_id=job_id,
+    )
+
+
+def _batch_payload(result: Any) -> dict[str, Any]:
+    """JSON-safe projection of one stack result."""
+    from dataclasses import asdict
+
+    return {
+        "ok": result.ok,
+        "batch": asdict(result.batch),
+        "members": [asdict(member) for member in result.members],
+        "combined_sha": result.combined_sha,
+        "conflicts": [
+            {"run_id": conflict.run_id, "paths": list(conflict.paths)}
+            for conflict in result.conflicts
+        ],
+        "owner_question": result.owner_question,
+        "notes": list(result.notes),
+    }
+
+
+def handle_batch_create(args: argparse.Namespace) -> int:
+    """Handle ``orch batch create``: record ordered lane candidates."""
+    from saberops.merge_queue import MergeQueueError, create_batch
+    from saberops.project import compute_project_identity
+
+    db = Database(args.db)
+    repo = Path(args.repo).expanduser().resolve()
+    try:
+        if not GitManager.is_git_repo(repo):
+            raise MergeQueueError(f"not a Git repository: {repo}")
+        if not GitManager.is_clean(repo):
+            raise MergeQueueError(
+                "the target worktree has uncommitted changes; commit or stash "
+                "them before recording a batch base"
+            )
+        base = args.base or GitManager.get_head_commit(repo)
+        branch = args.target_branch or GitManager.get_current_branch(repo)
+        if not branch:
+            raise MergeQueueError(
+                "the target is not on a branch; pass --target-branch"
+            )
+        project_id = args.project or compute_project_identity(repo).project_id
+        members = [_batch_member_from_run(db, spec) for spec in args.member]
+        batch = create_batch(
+            db,
+            project_id=project_id,
+            target_repo=repo,
+            target_branch=branch,
+            base_sha=base,
+            members=members,
+            plan_id=args.plan,
+        )
+    except (MergeQueueError, sqlite3.OperationalError) as exc:
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "errors": [str(exc)]}, indent=2, sort_keys=True))
+        else:
+            print(f"[!] {exc}", file=sys.stderr)
+        return 1
+    if getattr(args, "json", False):
+        from dataclasses import asdict
+
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "batch": asdict(batch),
+                    "members": [
+                        {
+                            "lane_id": member.lane_id,
+                            "job_id": member.job_id,
+                            "run_id": member.run_id,
+                            "candidate_sha": member.candidate_sha,
+                        }
+                        for member in members
+                    ],
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 0
+    print(f"batch {batch.batch_id} recorded on {batch.base_sha[:12]} ({branch})")
+    for member in members:
+        print(f"  {member.lane_id:<12} {member.run_id}  {member.candidate_sha[:12]}")
+    print(f"next: orch batch stack {batch.batch_id}")
+    return 0
+
+
+def handle_batch_stack(args: argparse.Namespace) -> int:
+    """Handle ``orch batch stack``: deterministic stacking, no gate, no accept."""
+    from saberops.merge_queue import MergeQueueError, stack_batch
+
+    db = Database(args.db)
+    try:
+        result = stack_batch(db, str(args.batch_id))
+    except (MergeQueueError, sqlite3.OperationalError) as exc:
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "errors": [str(exc)]}, indent=2, sort_keys=True))
+        else:
+            print(f"[!] {exc}", file=sys.stderr)
+        return 1
+    if getattr(args, "json", False):
+        print(json.dumps(_batch_payload(result), indent=2, sort_keys=True))
+        return 0 if result.ok else 1
+    print(f"batch {result.batch.batch_id}: {result.batch.status.value}")
+    for member in result.members:
+        detail = f"  ({member.drop_reason})" if member.drop_reason else ""
+        print(f"  {member.position}. {member.lane_id:<12} {member.run_id}  {member.status.value}{detail}")
+    if result.combined_sha:
+        print(f"combined {result.combined_sha} on {result.batch.branch}")
+    if result.owner_question:
+        print(result.owner_question, file=sys.stderr)
+    return 0 if result.ok else 1
 
 
 def _latest_handoff(db: Database, run_id: str, capsule: bool = True) -> tuple[str, Handoff | None]:
@@ -9262,6 +9467,11 @@ def _dispatch(args: argparse.Namespace) -> int:
             return handle_plan_file_adopt(args)
         elif args.plan_file_command == "auto-refresh":
             return handle_plan_file_auto_refresh(args)
+    elif args.command == "batch":
+        if args.batch_command == "create":
+            return handle_batch_create(args)
+        elif args.batch_command == "stack":
+            return handle_batch_stack(args)
     elif args.command == "handoff":
         return handle_handoff(args)
     elif args.command == "wait":

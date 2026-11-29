@@ -1137,3 +1137,330 @@ def test_mcp_refresh_resolves_project_local_run(
     resolved = _run_database(context, run.id)
     assert resolved.db_path == project_db.db_path
     assert resolved.get_run(run.id) is not None
+
+
+# ---------------------------------------------------------------------------
+# --- batch records and deterministic stacking (R3) ---
+# ---------------------------------------------------------------------------
+
+
+def _batch_lane(
+    repo: Path, base: str, branch: str, path: str, content: str
+) -> str:
+    """Commit one lane change on its own branch and return the candidate SHA."""
+    git(repo, "checkout", "-q", "-b", branch, base)
+    target = repo / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content, encoding="utf-8")
+    git(repo, "add", path)
+    git(repo, "commit", "-q", "-m", f"lane {branch}")
+    sha = git(repo, "rev-parse", "HEAD")
+    git(repo, "checkout", "-q", "main")
+    return sha
+
+
+def _batch_members(*pairs: tuple[str, str, str]) -> list[Any]:
+    from saberops.merge_queue import BatchMemberRequest
+
+    return [
+        BatchMemberRequest(lane_id=lane_id, run_id=run_id, candidate_sha=sha)
+        for lane_id, run_id, sha in pairs
+    ]
+
+
+def test_batch_stacks_disjoint_lanes_and_drops_a_conflict(tmp_path: Path) -> None:
+    """Closest: ``test_refresh_sibling_and_accept_separately``.
+
+    That test is the existing sibling-lane landing path: it accepts one
+    candidate and then refreshes the other through the run/worktree machinery,
+    one lane at a time, so it has no batch record and no combined commit to
+    assert.  Stacking is a new surface; this test drives it directly.
+
+    Two disjoint lanes and one conflicting lane yield two stacked members and
+    one ``STACK_CONFLICT`` that names the path git refused to resolve.
+    """
+    from datetime import UTC, datetime
+
+    from saberops.db import Database
+    from saberops.merge_queue import (
+        BatchStatus,
+        MemberStatus,
+        create_batch,
+        get_batch,
+        stack_batch,
+    )
+
+    repo, base = create_toy_repo(tmp_path)
+    first = _batch_lane(repo, base, "lane-first", "conflict.txt", "first\n")
+    disjoint = _batch_lane(repo, base, "lane-disjoint", "disjoint.txt", "other\n")
+    conflicting = _batch_lane(
+        repo, base, "lane-conflicting", "conflict.txt", "second\n"
+    )
+    db = Database(tmp_path / "owner.db")
+    batch = create_batch(
+        db,
+        project_id="toy-project",
+        target_repo=repo,
+        target_branch="main",
+        base_sha=base,
+        members=_batch_members(
+            ("L1", "run_first", first),
+            ("L2", "run_disjoint", disjoint),
+            ("L3", "run_conflicting", conflicting),
+        ),
+        now=datetime(2026, 11, 29, 12, 0, tzinfo=UTC),
+    )
+    assert batch.status == BatchStatus.QUEUED
+    assert batch.combined_sha is None
+
+    result = stack_batch(db, batch.batch_id)
+
+    assert result.batch.status == BatchStatus.STACKED
+    assert result.combined_sha is not None
+    by_run = {member.run_id: member for member in result.members}
+    assert by_run["run_first"].status == MemberStatus.STACKED
+    assert by_run["run_disjoint"].status == MemberStatus.STACKED
+    assert by_run["run_conflicting"].status == MemberStatus.STACK_CONFLICT
+    assert "conflict.txt" in (by_run["run_conflicting"].drop_reason or "")
+    assert result.conflicts[0].run_id == "run_conflicting"
+    assert result.conflicts[0].paths == ("conflict.txt",)
+
+    combined = result.combined_sha
+    assert _is_ancestor(repo, base, combined)
+    assert _is_ancestor(repo, first, combined)
+    assert _is_ancestor(repo, disjoint, combined)
+    assert not _is_ancestor(repo, conflicting, combined)
+    assert git(repo, "rev-parse", f"merge/{batch.batch_id}") == combined
+    message = git(repo, "log", "-1", "--format=%B", combined)
+    assert f"SaberOps-Batch: {batch.batch_id}" in message
+    assert "SaberOps-Members:" in message
+    first_parent_chain = git(repo, "rev-list", "--first-parent", combined).splitlines()
+    assert first_parent_chain[-1] == base
+    stored = get_batch(db, batch.batch_id)
+    assert stored is not None
+    assert stored.combined_sha == combined
+
+
+def test_batch_stack_recompute_reproduces_the_recorded_sha(tmp_path: Path) -> None:
+    """Closest: ``test_auto_refresh_rebuilds_in_landing_order_without_accepting``.
+
+    That scheduler test rebuilds one stale candidate in landing order and shows
+    the rebuild is deterministic, but it goes through the refresh run/worktree
+    path and records a new run.  A batch resume has no run and must reproduce
+    the recorded combined SHA or abandon the batch, which is a new invariant
+    and cannot be asserted there.
+
+    The same stack recomputed on a second attempt yields the identical commit;
+    a recorded SHA the recompute cannot reproduce abandons the batch and leaves
+    the branch where it was.
+    """
+    from datetime import UTC, datetime
+
+    from saberops.db import Database
+    from saberops.merge_queue import (
+        EVENT_STACK_RECOMPUTE_MISMATCH,
+        BatchStatus,
+        MergeQueueError,
+        batch_events,
+        create_batch,
+        stack_batch,
+    )
+
+    repo, base = create_toy_repo(tmp_path)
+    members = _batch_members(
+        ("L1", "run_a", _batch_lane(repo, base, "lane-a", "a.txt", "a\n")),
+        ("L2", "run_b", _batch_lane(repo, base, "lane-b", "b.txt", "b\n")),
+        ("L3", "run_c", _batch_lane(repo, base, "lane-c", "c.txt", "c\n")),
+    )
+    db = Database(tmp_path / "owner.db")
+    batch = create_batch(
+        db,
+        project_id="toy-project",
+        target_repo=repo,
+        target_branch="main",
+        base_sha=base,
+        members=members,
+        now=datetime(2026, 11, 29, 12, 0, tzinfo=UTC),
+    )
+    first = stack_batch(db, batch.batch_id)
+    assert first.ok and first.combined_sha is not None
+    recorded = first.combined_sha
+
+    again = stack_batch(db, batch.batch_id)
+    assert again.batch.status == BatchStatus.STACKED
+    assert again.batch.attempts == 2
+    assert again.combined_sha == recorded
+
+    with db._get_connection() as conn:
+        conn.execute(
+            "UPDATE merge_batches SET combined_sha = ? WHERE batch_id = ?",
+            (base, batch.batch_id),
+        )
+        conn.commit()
+    drifted = stack_batch(db, batch.batch_id)
+    assert drifted.batch.status == BatchStatus.ABANDONED
+    assert drifted.combined_sha is None
+    assert "does not reproduce" in " ".join(drifted.notes)
+    assert git(repo, "rev-parse", f"merge/{batch.batch_id}") == recorded
+    kinds = [event.kind for event in batch_events(db, batch.batch_id)]
+    assert EVENT_STACK_RECOMPUTE_MISMATCH in kinds
+    with pytest.raises(MergeQueueError, match="abandoned"):
+        stack_batch(db, batch.batch_id)
+
+
+def test_batch_tampered_member_blocks_at_stack_time_with_the_owner_question(
+    tmp_path: Path,
+) -> None:
+    """Closest: ``test_gate_tamper_gate_script_weakening_is_blocked``.
+
+    That adversarial test proves the shared ``verify_gate_definitions`` seam
+    refuses a candidate that edits its own gate.  It has no batch record to
+    extend: what this test adds is that the stacker runs that same seam over
+    the union of stacked members, attributes the flagged path to the member,
+    and blocks the batch as an owner question without creating the branch.
+
+    A tampered member never lands and never disappears silently.
+    """
+    from datetime import UTC, datetime
+
+    from saberops.db import Database
+    from saberops.merge_queue import (
+        EVENT_STACK_PROTECTION_BLOCKED,
+        BatchStatus,
+        MemberStatus,
+        batch_events,
+        create_batch,
+        stack_batch,
+    )
+
+    repo, base = create_toy_repo(tmp_path)
+    members = _batch_members(
+        ("L1", "run_clean_a", _batch_lane(repo, base, "lane-a", "a.txt", "a\n")),
+        ("L2", "run_clean_b", _batch_lane(repo, base, "lane-b", "b.txt", "b\n")),
+        (
+            "L3",
+            "run_tampered",
+            _batch_lane(repo, base, "lane-tampered", "conftest.py", "import pytest\n"),
+        ),
+    )
+    db = Database(tmp_path / "owner.db")
+    batch = create_batch(
+        db,
+        project_id="toy-project",
+        target_repo=repo,
+        target_branch="main",
+        base_sha=base,
+        members=members,
+        now=datetime(2026, 11, 29, 12, 0, tzinfo=UTC),
+    )
+    result = stack_batch(db, batch.batch_id)
+
+    assert result.batch.status == BatchStatus.BLOCKED
+    assert result.combined_sha is None
+    assert result.owner_question is not None
+    assert "gate definition" in result.owner_question
+    by_run = {member.run_id: member for member in result.members}
+    assert by_run["run_tampered"].status == MemberStatus.PROTECTION_BLOCKED
+    assert by_run["run_tampered"].drop_reason == "GATE_PROTECTED_PATH_MUTATED"
+    assert by_run["run_clean_a"].status == MemberStatus.STACKED
+    assert (
+        subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "--verify", f"merge/{batch.batch_id}"],
+            capture_output=True,
+        ).returncode
+        != 0
+    )
+    blocked = [
+        event
+        for event in batch_events(db, batch.batch_id)
+        if event.kind == EVENT_STACK_PROTECTION_BLOCKED
+    ]
+    assert len(blocked) == 1
+    assert blocked[0].payload["attributed_run_ids"] == ["run_tampered"]
+    assert blocked[0].payload["owner_question"] == result.owner_question
+
+
+def test_batch_cli_creates_and_stacks_an_explicit_batch(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Closest: ``test_refresh_is_explicit_cli_and_mcp_surface``.
+
+    That test asserts the explicit owner CLI surface of the existing refresh
+    landing path and has no batch verb to extend.  This one drives the new
+    ``orch batch create``/``stack`` pair end to end: the CLI resolves each
+    completed run's final candidate, records the batch, and stacks it.
+    """
+    from datetime import UTC, datetime
+
+    from saberops.db import Database
+    from saberops.merge_queue import BatchStatus
+    from saberops.models import Attempt, AttemptStatus
+
+    repo, base = create_toy_repo(tmp_path)
+    db = Database(tmp_path / "owner.db")
+    for index, path in enumerate(("a.txt", "b.txt", "c.txt")):
+        run_id = f"run_lane_{index}"
+        sha = _batch_lane(repo, base, f"lane-{index}", path, f"lane {index}\n")
+        db.create_run(
+            Run(
+                id=run_id,
+                task=f"lane {index}",
+                target_repo=str(repo),
+                base_commit=base,
+                tier=Tier.T1,
+                training_allowed=True,
+                gate_command="true",
+                status=RunStatus.COMPLETED,
+                created_at=datetime(2026, 11, 29, 12, 0, tzinfo=UTC).isoformat(),
+            )
+        )
+        db.create_attempt(
+            Attempt(
+                id=f"attempt_{index}",
+                run_id=run_id,
+                attempt_number=1,
+                provider="fake",
+                model="fake-model",
+                worktree_path=str(tmp_path / f"worktree-{index}"),
+                branch_name=f"lane-{index}",
+                status=AttemptStatus.SUCCESS,
+                commit_sha=sha,
+            )
+        )
+
+    create_code = cli_main(
+        [
+            "batch",
+            "create",
+            "--repo",
+            str(repo),
+            "--base",
+            base,
+            "--member",
+            "run_lane_0",
+            "--member",
+            "run_lane_1",
+            "--member",
+            "run_lane_2",
+            "--db",
+            str(db.db_path),
+            "--json",
+        ]
+    )
+    created = json.loads(capsys.readouterr().out)
+    assert create_code == 0
+    assert created["ok"] is True
+    assert len(created["members"]) == 3
+    batch_id = created["batch"]["batch_id"]
+
+    stack_code = cli_main(
+        ["batch", "stack", batch_id, "--db", str(db.db_path), "--json"]
+    )
+    stacked = json.loads(capsys.readouterr().out)
+    assert stack_code == 0
+    assert stacked["ok"] is True
+    assert stacked["batch"]["status"] == BatchStatus.STACKED.value
+    assert stacked["batch"]["combined_sha"] is not None
+    assert {member["status"] for member in stacked["members"]} == {
+        "STACKED"
+    }

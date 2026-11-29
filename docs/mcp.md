@@ -223,6 +223,17 @@ pushed. A failed refresh shows as `refresh-failed` with its error and stops the
 queue until the pair changes, rather than retrying every tick. With
 auto-refresh off, `STATE.md` and the next action give the exact manual command.
 
+`orch batch create --member RUN_ID[:LANE_ID] ...` (repeat for at least three
+members) and `orch batch stack BATCH_ID` are owner-only CLI verbs, never MCP
+tools. A batch is a durable record of completed lane candidates that share one
+base and one target, in landing order. Stacking merges them into one combined
+commit on the private `merge/<batch_id>` branch without resolving a single
+conflict: a conflicting lane is dropped with the paths git named, and a lane
+that edits a protected gate definition blocks the whole batch as an owner
+question instead of landing. Stacking is deterministic — recomputing the same
+members reproduces the same commit or abandons the batch — and it runs no gate,
+accepts nothing, moves no target branch and pushes nothing.
+
 `catch_up` is the read-only handoff for a new planning session. It returns the
 original request, the current candidate commit, the latest gate check and
 review **with the commit each assessed**, any open question, the preserved work
