@@ -45,18 +45,41 @@ event and the exact provider/model dispatch log.
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import sys
 from collections.abc import Generator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from pytest import MonkeyPatch
 
+from saberops.cli import build_parser
 from saberops.config import resolve_run_config
+from saberops.context_projection import (
+    EVIDENCE_BLOCK_MAX_CHARS,
+    build_retry_projection,
+    render_projection,
+)
+from saberops.control_plane import (
+    BindingRole,
+    OwnerBindings,
+    load_owner_bindings,
+    materialize_discovered_binding,
+    save_owner_bindings,
+    upsert_owner_binding,
+)
 from saberops.db import Database
 from saberops.git import GitManager
+from saberops.model_access import (
+    ReadinessService,
+    ReadinessStore,
+    build_access_registry,
+    default_account_connections,
+)
 from saberops.models import (
     AttemptStatus,
     DispatchOutcome,
@@ -71,6 +94,7 @@ from saberops.models import (
 )
 from saberops.orchestrator import Orchestrator
 from saberops.process import run_process
+from saberops.service import OrchestratorService
 from saberops.workers.base import WorkerAdapter
 from saberops.workers.registry import AdapterRegistry
 
@@ -814,3 +838,411 @@ def test_idle_tree_cut_reason_and_note_are_durable_on_the_attempt(
     assert completed and completed[0].payload is not None
     assert completed[0].payload["status"] == "FAILED"
     assert completed[0].payload["termination_reason"] == "idle_tree_cutoff"
+
+
+# ---------------------------------------------------------------------------
+# --- folded from tests/test_orchestrator_model_removed.py (H3) ---
+# ---------------------------------------------------------------------------
+
+_PROVIDER = "opencode"
+
+
+_CONNECTION = "opencode-account"
+
+
+_MODEL = "opencode/muse-spark-1.2-contributor-free"
+
+
+class _CountingWorker(WorkerAdapter):
+    """Deterministic stand-in for the vendor CLI; counts every invocation."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self.requests: list[WorkerRequest] = []
+
+    @property
+    def provider_name(self) -> str:
+        return _PROVIDER
+
+    def is_available(self) -> bool:
+        return True
+
+    def run(self, request: WorkerRequest) -> WorkerResult:
+        self.calls += 1
+        self.requests.append(request)
+        if request.read_only:
+            return WorkerResult(
+                provider=self.provider_name,
+                model=request.model,
+                status=AttemptStatus.SUCCESS,
+                summary="Scripted reviewer approved",
+                stdout="VERDICT: PASS\n",
+                stderr="",
+            )
+        (request.worktree_path / "calc.py").write_text("def add(a, b): return a + b\n")
+        return WorkerResult(
+            provider=self.provider_name,
+            model=request.model,
+            status=AttemptStatus.SUCCESS,
+            summary="implemented add",
+            stdout="done",
+            stderr="",
+            changed_paths=["calc.py"],
+            has_changes=True,
+        )
+
+
+def _init_orchestrator_repo(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    run_process(["git", "init", "-b", "main"], cwd=path)
+    run_process(["git", "config", "user.name", "Test Runner"], cwd=path)
+    run_process(["git", "config", "user.email", "test@localhost"], cwd=path)
+    (path / "calc.py").write_text("# placeholder\n")
+    run_process(["git", "add", "."], cwd=path)
+    run_process(["git", "commit", "-m", "init"], cwd=path)
+
+
+def _ready_readiness_service(tmp_path: Path) -> ReadinessService:
+    service = ReadinessService(
+        build_access_registry(default_account_connections()),
+        ReadinessStore(tmp_path / "access-readiness.json"),
+        which=lambda _name: "/fake/bin",
+        max_age=timedelta(days=36500),
+    )
+    service.record_success(_CONNECTION)
+    service.record_success("codex-chatgpt-account")
+    return service
+
+
+def _seed_verified_worker_posture(config_home: Path) -> None:
+    """Allow the deterministic fake route through a synthetic Billing posture."""
+    cfg_dir = config_home / "saberops"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    today_iso = datetime.now(UTC).date().isoformat()
+    (cfg_dir / "control_plane.json").write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "providers": {_PROVIDER: {"state": "ALLOWED"}},
+                "quota_pools": {
+                    "opencode-go": {"mode": "UNENFORCED", "overage_possible": False},
+                    "opencode-zen": {"mode": "UNENFORCED", "overage_possible": False},
+                },
+                "postures": {
+                    _PROVIDER: {
+                        "class": "A",
+                        "policy_urls": ["https://example.com/opencode-policy"],
+                        "ttl_days": 90,
+                        "verified_on": today_iso,
+                        "note": "synthetic verified test posture for the fake worker",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def _write_pre_phase_1_1_store(path: Path) -> str:
+    """Write the exact store a pre-1.1 release saved with a pinned PLAN binding."""
+    binding, profile, pool = materialize_discovered_binding(
+        connection_id=_CONNECTION,
+        provider=_PROVIDER,
+        model=_MODEL,
+        binding_role=BindingRole.PLAN,
+    )
+    payload = upsert_owner_binding(
+        OwnerBindings(), binding=binding, profile=profile, pool=pool
+    ).to_dict()
+    payload["orch_binding_policy"] = {
+        "mode": "PINNED",
+        "pinned_binding_id": binding.binding_id,
+        "preferred_binding_ids": [],
+    }
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    return binding.binding_id
+
+
+def test_run_makes_no_model_call_outside_worker_reviewer_and_advisor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-config"))
+    # The gate's host memory lease is not this test's subject (the rig does the
+    # same); keeping it off makes the run deterministic on a busy host.
+    monkeypatch.setenv("SABEROPS_GATE_MEMORY_GUARD", "0")
+    _seed_verified_worker_posture(tmp_path / "xdg-config")
+    store = tmp_path / "bindings.json"
+    _write_pre_phase_1_1_store(store)
+    monkeypatch.setenv("ORCH_BINDING_STORE", str(store))
+    worker = _CountingWorker()
+    repo = tmp_path / "repo"
+    _init_orchestrator_repo(repo)
+    db = Database(tmp_path / "orch.db")
+    service = OrchestratorService(
+        db=db,
+        registry=AdapterRegistry([worker]),
+        worktree_base=tmp_path / "worktrees",
+        readiness_service=_ready_readiness_service(tmp_path),
+    )
+
+    result = service.run_sync(
+        task="Add function",
+        repo_path=repo,
+        gate_command="true",
+    )
+
+    # The subject is which model calls happened, not the gate outcome: under
+    # machine load the configured-gate step can fail on its own.
+    assert result.run_id
+    assert worker.calls >= 1
+    assert not any("bounded advisory guidance" in request.task for request in worker.requests)
+    guidance = db.get_events_by_type(result.run_id, "orchestrator_guidance_result")
+    assert guidance == []
+
+
+def test_pre_phase_1_1_orchestrator_selection_is_ignored_with_one_notice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    store = tmp_path / "bindings.json"
+    binding_id = _write_pre_phase_1_1_store(store)
+    monkeypatch.setenv("ORCH_BINDING_STORE", str(store))
+
+    owner = load_owner_bindings()
+    assert [b.binding_id for b in owner.registry.list_bindings()] == [binding_id]
+    first = capsys.readouterr().err
+    assert "orchestrator" in first.lower()
+    assert "ignored" in first.lower()
+
+    # One notice per store, never one per load: the process is already told.
+    assert load_owner_bindings().registry.list_bindings()[0].binding_id == binding_id
+    assert capsys.readouterr().err == ""
+
+    # The next write drops the retired selection instead of carrying it forward.
+    save_owner_bindings(owner)
+    saved = json.loads(store.read_text(encoding="utf-8"))
+    assert "orch_binding_policy" not in saved
+
+
+def test_orchestrator_owner_verb_is_gone() -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        build_parser().parse_args(["orchestrator", "show"])
+    assert excinfo.value.code == 2
+
+
+# ---------------------------------------------------------------------------
+# --- folded from tests/test_h33_retry_evidence.py (H33) ---
+# ---------------------------------------------------------------------------
+
+STDERR_WARNING = "WARNING: coverage threshold not configured; continuing"
+
+
+FAILING_TEST_NAME = "test_the_answer_is_forty_two"
+
+
+TRUNCATION_MARKER = "\n...[truncated]...\n"
+
+
+NOTICE = "[truncated]"
+
+
+#: The present streams share one evidence block: half each when both are
+#: present, the whole block for a lone stream (as before this lane).
+TWO_STREAM_LIMIT = EVIDENCE_BLOCK_MAX_CHARS // 2
+
+
+SINGLE_STREAM_LIMIT = EVIDENCE_BLOCK_MAX_CHARS
+
+
+#: The fixed line naming the failed gate and one stream label; both labels
+#: ("Gate stderr excerpt:\n", "Gate stdout excerpt:\n") are the same length.
+GATE_LINE = "Prior gate 'pytest -q' failed with exit code 1."
+
+
+LABEL = "Gate stdout excerpt:\n"
+
+
+def pruned_max(limit: int) -> int:
+    """Return the longest text one pruned stream keeps: head + marker + tail."""
+    return 2 * limit + len(TRUNCATION_MARKER)
+
+
+#: Both labelled streams with their truncation notices, plus the newlines that
+#: join them to the gate line.
+MAX_FAILURE_EXCERPT = (
+    len(GATE_LINE) + 4 + 2 * (len(LABEL) + pruned_max(TWO_STREAM_LIMIT) + len(NOTICE))
+)
+
+
+def _failed_check_outputs(scratch: Path) -> tuple[int, str, str]:
+    """Run one real failing check that warns on stderr.
+
+    The check is a script (as a project's check usually is): it writes its
+    warning to stderr, then runs a failing pytest, whose summary lands on
+    stdout.  Returns the recorded ``(exit_code, stdout, stderr)``.
+    """
+    test_file = scratch / "test_fixture_check.py"
+    test_file.write_text(
+        "def test_the_answer_is_forty_two():\n"
+        "    assert 41 + 1 == 43\n",
+        encoding="utf-8",
+    )
+    check_file = scratch / "check.sh.py"
+    check_file.write_text(
+        "import subprocess\n"
+        "import sys\n"
+        "\n"
+        f"print({STDERR_WARNING!r}, file=sys.stderr, flush=True)\n"
+        "raise SystemExit(\n"
+        "    subprocess.call(\n"
+        "        [sys.executable, '-m', 'pytest', '-q', '-p', 'no:cacheprovider',\n"
+        "         '-p', 'no:cov', 'test_fixture_check.py'],\n"
+        "        cwd=__file__.rsplit('/', 1)[0],\n"
+        "    )\n"
+        ")\n",
+        encoding="utf-8",
+    )
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("PYTEST_", "COV_"))
+    }
+    completed = subprocess.run(
+        [sys.executable, str(check_file)],
+        cwd=scratch,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    return completed.returncode, completed.stdout, completed.stderr
+
+
+def _prior_attempt() -> SimpleNamespace:
+    return SimpleNamespace(
+        attempt_number=1,
+        provider="fixture-provider",
+        model="fixture-model",
+        base_sha="base-sha",
+        worker_error=None,
+    )
+
+
+def _retry_prompt(
+    *,
+    stdout: str,
+    stderr: str,
+    exit_code: int = 1,
+) -> str:
+    check = SimpleNamespace(
+        gate_command="pytest -q",
+        exit_code=exit_code,
+        stdout=stdout,
+        stderr=stderr,
+    )
+    projection = build_retry_projection(
+        original_task="Make the answer forty-two.",
+        attempt_idx=2,
+        prior_attempt=_prior_attempt(),
+        prior_check=check,
+        inherited_base_sha="base-sha",
+    )
+    rendered = render_projection(
+        projection,
+        validation_policy_text="VALIDATION POLICY\nRun the configured check.",
+        validation_policy_marker="VALIDATION POLICY",
+    )
+    return rendered.prompt
+
+
+def test_retry_prompt_carries_the_stdout_failure_summary(tmp_path: Path) -> None:
+    """The fixture's pytest summary reaches the retry prompt beside the warning."""
+    exit_code, stdout, stderr = _failed_check_outputs(tmp_path)
+    assert exit_code != 0
+    assert STDERR_WARNING in stderr
+    assert FAILING_TEST_NAME in stdout
+
+    prompt = _retry_prompt(stdout=stdout, stderr=stderr, exit_code=exit_code)
+
+    assert "Gate stderr excerpt:" in prompt
+    assert STDERR_WARNING in prompt
+    assert "Gate stdout excerpt:" in prompt
+    assert FAILING_TEST_NAME in prompt
+
+
+def test_retry_prompt_still_carries_stdout_without_stderr(tmp_path: Path) -> None:
+    """A stdout-only failure keeps working exactly as before."""
+    exit_code, stdout, _stderr = _failed_check_outputs(tmp_path)
+    prompt = _retry_prompt(stdout=stdout, stderr="", exit_code=exit_code)
+
+    assert "Gate stdout excerpt:" in prompt
+    assert FAILING_TEST_NAME in prompt
+    assert "Gate stderr excerpt:" not in prompt
+
+
+def test_retry_evidence_keeps_head_and_tail_of_both_streams() -> None:
+    """Each stream is pruned head and tail and labelled, with a bounded total."""
+    stdout = (
+        "SHORT SUMMARY: " + FAILING_TEST_NAME + " failed\n"
+        + "x" * 20000
+        + "\nFINAL SUMMARY LINE: 1 failed, 2 passed"
+    )
+    stderr = (
+        "STDERR HEAD: " + STDERR_WARNING + "\n"
+        + "y" * 20000
+        + "\nSTDERR TAIL: traceback ended"
+    )
+    projection = build_retry_projection(
+        original_task="Make the answer forty-two.",
+        attempt_idx=2,
+        prior_attempt=_prior_attempt(),
+        prior_check=SimpleNamespace(
+            gate_command="pytest -q", exit_code=1, stdout=stdout, stderr=stderr
+        ),
+        inherited_base_sha="base-sha",
+    )
+    excerpt = projection.failure_excerpt or ""
+
+    # Both streams, each labelled.
+    assert "Gate stdout excerpt:" in excerpt
+    assert "Gate stderr excerpt:" in excerpt
+    # Head and tail of both streams survive the prune.
+    assert "SHORT SUMMARY: " + FAILING_TEST_NAME in excerpt
+    assert "FINAL SUMMARY LINE: 1 failed, 2 passed" in excerpt
+    assert "STDERR HEAD: " + STDERR_WARNING in excerpt
+    assert "STDERR TAIL: traceback ended" in excerpt
+    # Each stream is marked as truncated.
+    assert [line for line in excerpt.splitlines() if line == NOTICE] == [
+        NOTICE,
+        NOTICE,
+    ]
+    # Both streams together keep one old stream's worth of pruned text (two
+    # heads and two tails at half the block each), plus their markers.
+    assert len(excerpt) <= MAX_FAILURE_EXCERPT
+
+
+def test_a_lone_stream_keeps_the_whole_evidence_block() -> None:
+    """Splitting the budget must not shrink a single-stream retry's evidence."""
+    stdout = "HEAD: " + FAILING_TEST_NAME + "\n" + "x" * 20000 + "\nTAIL: 1 failed"
+    projection = build_retry_projection(
+        original_task="Make the answer forty-two.",
+        attempt_idx=2,
+        prior_attempt=_prior_attempt(),
+        prior_check=SimpleNamespace(
+            gate_command="pytest -q", exit_code=1, stdout=stdout, stderr=""
+        ),
+        inherited_base_sha="base-sha",
+    )
+    excerpt = projection.failure_excerpt or ""
+
+    assert "HEAD: " + FAILING_TEST_NAME in excerpt
+    assert "TAIL: 1 failed" in excerpt
+    # Exactly the one-stream size this lane found: the whole block, one label,
+    # one marker and one notice.
+    assert len(excerpt) == (
+        len(GATE_LINE)
+        + 2
+        + len(LABEL)
+        + pruned_max(SINGLE_STREAM_LIMIT)
+        + len(NOTICE)
+    )
