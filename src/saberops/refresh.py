@@ -157,6 +157,17 @@ def refresh_candidate(service: OrchestratorService, run_id: str) -> dict[str, An
         if commit.returncode:
             raise RuntimeError(f"Cannot commit refreshed candidate in {wt}: {commit.stderr}")
         new_sha = GitManager.get_head_commit(wt)
+        # A refresh never republishes a change the owner already rejected for
+        # this job (N19, ADR-0124): the identical change is not a correction.
+        from saberops.candidate_lifecycle import identical_rejected_candidate
+
+        identical_candidate = identical_rejected_candidate(db, new_id, new_sha)
+        if identical_candidate is not None:
+            raise RuntimeError(
+                "Refresh refused: the refreshed change is identical to candidate "
+                f"{identical_candidate.candidate_sha[:8]} that the owner rejected "
+                f"on run {identical_candidate.run_id}, so it is not a correction."
+            )
         new_attempt = Attempt(
             id=attempt_id,
             run_id=new_id,

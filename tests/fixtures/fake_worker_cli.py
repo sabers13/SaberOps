@@ -240,6 +240,17 @@ def _repair_no_changes_requested(prompt_text: str) -> bool:
     )
 
 
+def _no_commit_requested() -> bool:
+    """Test control: a worker turn that ends successfully without changing code.
+
+    Models the owner's N19 continuation: the correction was asked for, the
+    worker answered, and its worktree stayed exactly as the inherited candidate
+    left it.
+    """
+    cfg = _read_control_json(_worker_control_path())
+    return bool(cfg.get("no_commit"))
+
+
 def _reviewer_prompt_log_append(prompt: str) -> None:
     """Append one reviewer prompt to the test log named by the rig, if any.
 
@@ -636,8 +647,10 @@ def _handle_codex(
     sandbox = _get_arg_value(args, "--sandbox")
     control = _read_control_json(_worker_control_path())
     ignore_read_only = bool(control.get("ignore_read_only"))
-    if (sandbox != "read-only" or ignore_read_only) and not _repair_no_changes_requested(
-        prompt_text
+    if (
+        (sandbox != "read-only" or ignore_read_only)
+        and not _repair_no_changes_requested(prompt_text)
+        and not _no_commit_requested()
     ):
         _commit_change(workdir, "codex", target_file, content)
     report_text = control.get("report_text")
@@ -882,7 +895,7 @@ def _serve_opencode(
                     )
                     return
 
-                if not _repair_no_changes_requested(text):
+                if not _repair_no_changes_requested(text) and not _no_commit_requested():
                     _commit_change(workdir, "opencode", target_file, content)
                 reported = _identity_from(turn_cfg, "opencode") or _reported_identity(
                     "opencode"
@@ -1003,7 +1016,7 @@ def _handle_opencode(
     _wait_for_control_file()
     if switched is not None:
         return switched
-    if not _repair_no_changes_requested(prompt_text):
+    if not _repair_no_changes_requested(prompt_text) and not _no_commit_requested():
         _commit_change(Path.cwd(), "opencode", target_file, content)
     start_part: dict[str, Any] = {"type": "step-start"}
     identity = _reported_identity("opencode")

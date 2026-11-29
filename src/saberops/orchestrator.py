@@ -4585,6 +4585,124 @@ class Orchestrator:
                     dispatch_evidence.candidate_sha = commit_sha
                     self.db.update_dispatch_evidence(dispatch_evidence)
 
+                    # A rejection is never satisfied by the identical change
+                    # (N19, ADR-0124).  When the candidate's change repeats one
+                    # the owner already rejected for this same job -- the same
+                    # commit, or the same stable patch id -- it is not a
+                    # correction: it never becomes a candidate, never reaches
+                    # review, and never qualifies for acceptance.  The run stops
+                    # here, and the job reports the no-change outcome, with the
+                    # rejection note, and waits for the owner.
+                    from saberops.candidate_lifecycle import (
+                        IDENTICAL_REJECTION_EVENT_TYPE,
+                        REJECTION_MATCH_COMMIT,
+                        REJECTION_MATCH_PATCH_ID,
+                        identical_rejected_candidate,
+                    )
+
+                    identical_rejection = (
+                        identical_rejected_candidate(self.db, run_id, commit_sha)
+                        if run_job_id
+                        else None
+                    )
+                    if identical_rejection is not None:
+                        rejection_note: str | None = None
+                        if run_job_id:
+                            from saberops.jobs import store as _job_store
+
+                            job_notes = _job_store.list_steering_notes(
+                                self.db, run_job_id
+                            )
+                            if job_notes:
+                                rejection_note = job_notes[-1].body
+                        if commit_sha == identical_rejection.candidate_sha:
+                            no_change_summary = (
+                                f"The correction made no change: candidate "
+                                f"{commit_sha[:8]} is identical to candidate "
+                                f"{identical_rejection.candidate_sha[:8]} that the "
+                                f"owner rejected on run "
+                                f"{identical_rejection.run_id}. It was not offered "
+                                "for review or acceptance; reject again with a "
+                                "corrected note, or resume the job from scratch."
+                            )
+                        else:
+                            no_change_summary = (
+                                f"The correction reproduced the rejected change: "
+                                f"candidate {commit_sha[:8]} has the same change "
+                                f"(patch-id {identical_rejection.patch_id}) as "
+                                f"candidate "
+                                f"{identical_rejection.candidate_sha[:8]} that the "
+                                f"owner rejected on run "
+                                f"{identical_rejection.run_id}. It was not offered "
+                                "for review or acceptance; reject again with a "
+                                "corrected note, or resume the job from scratch."
+                            )
+                        if rejection_note:
+                            no_change_summary += f" Rejection note: {rejection_note}"
+                        now_no_change = current_iso_timestamp()
+                        attempt.status = AttemptStatus.FAILED
+                        attempt.worker_stdout = worker_res.stdout
+                        attempt.worker_stderr = worker_res.stderr
+                        attempt.worker_error = no_change_summary
+                        attempt.completed_at = now_no_change
+                        self.db.update_attempt(
+                            attempt_id=attempt_id,
+                            status=AttemptStatus.FAILED,
+                            worker_stdout=worker_res.stdout,
+                            worker_stderr=worker_res.stderr,
+                            worker_error=no_change_summary,
+                            completed_at=now_no_change,
+                        )
+                        self.db.record_event(
+                            run_id,
+                            IDENTICAL_REJECTION_EVENT_TYPE,
+                            attempt_id=attempt_id,
+                            payload={
+                                "candidate_sha": commit_sha,
+                                "rejected_candidate_sha": (
+                                    identical_rejection.candidate_sha
+                                ),
+                                "rejected_run_id": identical_rejection.run_id,
+                                "match": (
+                                    REJECTION_MATCH_COMMIT
+                                    if commit_sha == identical_rejection.candidate_sha
+                                    else REJECTION_MATCH_PATCH_ID
+                                ),
+                                "patch_id": identical_rejection.patch_id,
+                                "job_id": run_job_id,
+                                "note": rejection_note,
+                            },
+                        )
+                        attempts.append(attempt)
+                        active_attempt_id = None
+                        self.db.update_run(
+                            run_id=run_id,
+                            status=RunStatus.FAILED,
+                            completed_at=now_no_change,
+                            result_summary=no_change_summary,
+                        )
+                        self.db.record_event(
+                            run_id,
+                            "run_failed",
+                            attempt_id=attempt_id,
+                            payload={
+                                "summary": no_change_summary,
+                                "attempts_count": len(attempts),
+                                "reason": "identical_to_rejected_candidate",
+                            },
+                        )
+                        return RunResult(
+                            run_id=run_id,
+                            passed=False,
+                            status=RunStatus.FAILED,
+                            summary=no_change_summary,
+                            target_repo=str(repo),
+                            base_commit=base_commit,
+                            attempts=attempts,
+                            checks=checks,
+                            reviews=reviews,
+                        )
+
                     # Run gate verification in worktree
                     gate_payload: dict[str, Any] = {
                         "gate_command": gate_command,

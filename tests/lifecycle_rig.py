@@ -178,6 +178,7 @@ class RigEnvironment:
         ignore_read_only: bool | None = None,
         report_text: str | None = None,
         repair_mode: str | None = None,
+        no_commit: bool = False,
         advisor_questions: list[str] | None = None,
         advisor_log: Path | None = None,
         advisor_delay_seconds: float | None = None,
@@ -211,6 +212,8 @@ class RigEnvironment:
             payload["report_text"] = report_text
         if repair_mode is not None:
             payload["repair_mode"] = repair_mode
+        if no_commit:
+            payload["no_commit"] = True
         if advisor_questions is not None:
             payload["advisor_questions"] = list(advisor_questions)
         if advisor_log is not None:

@@ -8,7 +8,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NoReturn
 
-from saberops.candidate_lifecycle import find_matching_rejection_event
+from saberops.candidate_lifecycle import (
+    RejectedCandidateIdentity,
+    find_matching_rejection_event,
+    identical_rejected_candidate,
+    identical_rejection_evidence,
+    identical_rejection_message,
+)
 from saberops.db import Database, current_iso_timestamp
 from saberops.gate_receipt import find_valid_receipt, receipt_summary
 from saberops.gate_runner import (
@@ -211,6 +217,41 @@ class AcceptEngine:
 
     def __init__(self, db: Database | None = None) -> None:
         self.db = db or Database()
+
+    def _identical_rejection_refusal(self, run_id: str) -> str | None:
+        """Refusal when this run recorded a correction that made no change.
+
+        Reads the durable classification the engine writes when a candidate
+        repeats a candidate the owner rejected for the same job (N19,
+        ADR-0124).  The refusal is owner-facing and names the rejected
+        candidate and run, so it applies even though the run stopped as
+        FAILED instead of offering a candidate.
+        """
+        event = identical_rejection_evidence(self.db, run_id)
+        if event is None:
+            return None
+        payload = event.payload if isinstance(event.payload, dict) else {}
+        rejected_run_id = payload.get("rejected_run_id")
+        rejected_sha = payload.get("rejected_candidate_sha")
+        if not isinstance(rejected_run_id, str) or not isinstance(rejected_sha, str):
+            return None
+        patch_id = payload.get("patch_id")
+        identity = RejectedCandidateIdentity(
+            run_id=rejected_run_id,
+            candidate_sha=rejected_sha,
+            base_sha="",
+            patch_id=str(patch_id) if isinstance(patch_id, str) else None,
+        )
+        candidate_sha = payload.get("candidate_sha")
+        note = payload.get("note")
+        return identical_rejection_message(
+            run_id,
+            identity,
+            candidate_sha=(
+                str(candidate_sha) if isinstance(candidate_sha, str) else None
+            ),
+            note=str(note) if isinstance(note, str) and note else None,
+        )
 
     def _resolve_review_required_from_persisted_run(self, run_id: str) -> bool:
         """Return whether independent review is required for ``run_id``.
@@ -846,6 +887,16 @@ class AcceptEngine:
         if run is None:
             checks.append(_fail("run_completed", "Run completed", f"Run '{run_id}' not found"))
             return AcceptEligibility(run_id=run_id, eligible=False, checks=tuple(checks))
+        identical_refusal = self._identical_rejection_refusal(run_id)
+        if identical_refusal is not None:
+            checks.append(
+                _fail(
+                    "candidate_not_rejected",
+                    "Candidate not rejected",
+                    identical_refusal,
+                )
+            )
+            return AcceptEligibility(run_id=run_id, eligible=False, checks=tuple(checks))
         if run.status != RunStatus.COMPLETED:
             checks.append(
                 _fail(
@@ -924,6 +975,24 @@ class AcceptEngine:
                 "No owner rejection recorded for this candidate",
             )
         )
+
+        # A candidate whose change repeats one the owner rejected for this
+        # same job is not a correction (N19, ADR-0124).  The same commit, or
+        # the same stable patch id, is never acceptable.
+        identical_candidate = identical_rejected_candidate(
+            self.db, run_id, candidate_sha
+        )
+        if identical_candidate is not None:
+            checks.append(
+                _fail(
+                    "candidate_not_rejected",
+                    "Candidate not rejected",
+                    identical_rejection_message(
+                        run_id, identical_candidate, candidate_sha=candidate_sha
+                    ),
+                )
+            )
+            return AcceptEligibility(run_id=run_id, eligible=False, checks=tuple(checks))
 
         # A steering note that never reached a worker is a
         # correction the engine still owes the worker.  Accepting past it would
@@ -1302,6 +1371,10 @@ class AcceptEngine:
         if _is_internal_team_worker(run):
             raise RuntimeError("Accept the combined parent Work, not an internal team worker.")
 
+        identical_refusal = self._identical_rejection_refusal(run_id)
+        if identical_refusal is not None:
+            raise RuntimeError(identical_refusal)
+
         if run.status != RunStatus.COMPLETED:
             raise RuntimeError(
                 f"Cannot accept run '{run_id}': status is {run.status.value}, expected COMPLETED"
@@ -1341,6 +1414,19 @@ class AcceptEngine:
             raise RuntimeError(
                 f"Cannot accept run '{run_id}': candidate {candidate_sha[:8]} "
                 "was rejected by the owner (candidate_rejected event)."
+            )
+
+        # A candidate whose change repeats one the owner rejected for this
+        # same job is not a correction (N19, ADR-0124): the same commit, or
+        # the same stable patch id, is never acceptable.
+        identical_candidate = identical_rejected_candidate(
+            self.db, run_id, candidate_sha
+        )
+        if identical_candidate is not None:
+            raise RuntimeError(
+                identical_rejection_message(
+                    run_id, identical_candidate, candidate_sha=candidate_sha
+                )
             )
 
         # The repository is derived from the run's own persisted identity, never

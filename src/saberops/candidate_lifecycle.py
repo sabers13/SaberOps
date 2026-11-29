@@ -90,6 +90,15 @@ answered per source):
   target-HEAD movement, but authoritative acceptance still wins
   (ACCEPTED > REJECTED), because acceptance means the repository was
   actually integrated.
+* Identical-to-rejection identity -- a candidate whose change repeats a
+  candidate the owner rejected for the SAME job (same commit, or the
+  same stable ``git patch-id``) is not a correction (ADR-0124).  The scope
+  is the job's run chain, read through :func:`job_rejected_candidates`;
+  :func:`identical_rejected_candidate` is the one identity rule the
+  engine's candidate-ready guard, the AcceptEngine precondition and the
+  ADR-0116 carry guard consume.  The engine records its classification as
+  a ``candidate_identical_to_rejection`` event; a run without a job
+  record has no rejection scope.
 
 Precedence (highest first): ACCEPTED > REJECTED > STALE > REVIEWED >
 IN_REVIEW > READY.  Rationale: terminal owner acceptance is never
@@ -111,6 +120,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
+from dataclasses import replace as dataclass_replace
 from typing import TYPE_CHECKING
 
 from saberops.models import (
@@ -151,6 +161,17 @@ REJECTION_EVENT_TYPE: str = "candidate_rejected"
 
 #: Projection reason used when a matching rejection event proves REJECTED.
 REJECTION_REASON: str = "owner_rejected_matching_candidate"
+
+#: Durable classification recorded on a run whose candidate's change is
+#: identical to a candidate the owner already rejected for the SAME job.
+#: A rejection must never be satisfied by the identical change, so such a
+#: run stops before review and acceptance with this evidence
+#: (N19, ADR-0124).
+IDENTICAL_REJECTION_EVENT_TYPE: str = "candidate_identical_to_rejection"
+
+#: How an identical-to-rejection match was proven (payload ``match`` field).
+REJECTION_MATCH_COMMIT: str = "same_commit"
+REJECTION_MATCH_PATCH_ID: str = "same_patch_id"
 
 #: Strict canonical candidate SHA: 40 lowercase hex chars.  Mirrors the
 #: acceptance verifier's canonical-SHA rule so rejection evidence can
@@ -216,6 +237,158 @@ def find_matching_rejection_event(
         if latest is None or event.id > latest.id:
             latest = event
     return latest
+
+
+@dataclass(frozen=True)
+class RejectedCandidateIdentity:
+    """One candidate the owner rejected for a job, plus its change identity.
+
+    ``patch_id`` is the stable ``git patch-id`` of the candidate's change
+    against its own run base.  It is filled by
+    :func:`identical_rejected_candidate` only when the comparison needs it,
+    so ordinary read paths run no Git command; ``None`` never matches.
+    """
+
+    run_id: str
+    candidate_sha: str
+    base_sha: str
+    patch_id: str | None = None
+
+
+def job_rejected_candidates(
+    db: Database, run_id: str
+) -> tuple[RejectedCandidateIdentity, ...]:
+    """Every candidate the owner rejected across ``run_id``'s job chain.
+
+    The job is the durable unit a correction belongs to, so a rejection of
+    candidate A on run 1 still governs a successor or refreshed run of the
+    same job.  A run with no job record is its own scope (no rejections).
+    Malformed rejection evidence never contributes.
+    """
+    from saberops.jobs.store import find_job_for_run
+
+    job = find_job_for_run(db, run_id)
+    if job is None:
+        return ()
+    found: list[RejectedCandidateIdentity] = []
+    seen: set[tuple[str, str]] = set()
+    for chain_run_id in job.run_ids:
+        chain_run = db.get_run(chain_run_id)
+        if chain_run is None:
+            continue
+        for event in db.get_events_by_type(chain_run_id, REJECTION_EVENT_TYPE):
+            payload = event.payload
+            if not isinstance(payload, dict):
+                continue
+            rejected_sha = payload.get("candidate_sha")
+            if not isinstance(rejected_sha, str) or not is_canonical_candidate_sha(
+                rejected_sha
+            ):
+                continue
+            key = (chain_run_id, rejected_sha)
+            if key in seen:
+                continue
+            seen.add(key)
+            found.append(
+                RejectedCandidateIdentity(
+                    run_id=chain_run_id,
+                    candidate_sha=rejected_sha,
+                    base_sha=chain_run.base_commit,
+                )
+            )
+    return tuple(found)
+
+
+def _rejected_patch_id(
+    db: Database, identity: RejectedCandidateIdentity
+) -> str | None:
+    """The stable patch id of one rejected candidate's own change."""
+    from saberops.review_carry import candidate_patch_id
+
+    run = db.get_run(identity.run_id)
+    if run is None:
+        return None
+    return candidate_patch_id(run.target_repo, run.base_commit, identity.candidate_sha)
+
+
+def identical_rejected_candidate(
+    db: Database, run_id: str, candidate_sha: str
+) -> RejectedCandidateIdentity | None:
+    """The job's rejected candidate identical to ``candidate_sha``, if any.
+
+    The one identity rule behind "a rejection is never satisfied by the
+    identical change": the same commit, or the same stable ``git patch-id``
+    as a rejected candidate of the same job.  Anything that cannot be
+    proven identical (a different patch id, an unreadable change, a run
+    without a job) is not a match.
+    """
+    if not is_canonical_candidate_sha(candidate_sha):
+        return None
+    rejected = job_rejected_candidates(db, run_id)
+    if not rejected:
+        return None
+    for identity in rejected:
+        if identity.candidate_sha == candidate_sha:
+            return identity
+    run = db.get_run(run_id)
+    if run is None:
+        return None
+    from saberops.review_carry import candidate_patch_id
+
+    current_patch_id = candidate_patch_id(
+        run.target_repo, run.base_commit, candidate_sha
+    )
+    if current_patch_id is None:
+        return None
+    for identity in rejected:
+        if _rejected_patch_id(db, identity) == current_patch_id:
+            return dataclass_replace(identity, patch_id=current_patch_id)
+    return None
+
+
+def identical_rejection_evidence(db: Database, run_id: str) -> OrchEvent | None:
+    """The latest durable identical-rejection classification on ``run_id``."""
+    latest: OrchEvent | None = None
+    for event in db.get_events_by_type(run_id, IDENTICAL_REJECTION_EVENT_TYPE):
+        if latest is None or event.id > latest.id:
+            latest = event
+    return latest
+
+
+def identical_rejection_message(
+    run_id: str,
+    identity: RejectedCandidateIdentity,
+    *,
+    candidate_sha: str | None = None,
+    note: str | None = None,
+) -> str:
+    """The owner-facing refusal for a change that repeats a rejected one.
+
+    The same commit reads as "the correction made no change"; an identical
+    change committed afresh reads as "the correction reproduced the rejected
+    change" and names the patch id that proves it.
+    """
+    current = candidate_sha or identity.candidate_sha
+    if current == identity.candidate_sha:
+        detail = (
+            f"the correction made no change -- candidate {current[:8]} is identical "
+            f"to the candidate the owner rejected on run {identity.run_id} "
+            "(the same commit)"
+        )
+    else:
+        detail = (
+            f"the correction reproduced the rejected change -- candidate "
+            f"{current[:8]} has the same change (patch-id {identity.patch_id}) as "
+            f"candidate {identity.candidate_sha[:8]} that the owner rejected on run "
+            f"{identity.run_id}"
+        )
+    message = (
+        f"Cannot accept run '{run_id}': {detail}. Reject again with a corrected "
+        "note, or resume the job from scratch."
+    )
+    if note:
+        message += f" Rejection note: {note}"
+    return message
 
 
 def can_reject_candidate(db: Database, run_id: str) -> bool:

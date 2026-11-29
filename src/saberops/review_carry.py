@@ -96,6 +96,20 @@ def carry_review_for_refresh(
     engine = AcceptEngine(db=db)
     if not engine.review_required(source_run.id) or not engine.review_required(run_id):
         return None
+    # A rejection is never satisfied by the identical change (N19,
+    # ADR-0124).  A rejected source candidate's review never carries, and a
+    # refreshed candidate identical to any candidate the owner rejected for
+    # the same job never receives a carried review; the ordinary fresh review
+    # path applies (and acceptance itself still refuses the identical change).
+    from saberops.candidate_lifecycle import (
+        find_matching_rejection_event,
+        identical_rejected_candidate,
+    )
+
+    if find_matching_rejection_event(db, source_run.id, source_candidate_sha) is not None:
+        return None
+    if identical_rejected_candidate(db, run_id, candidate_sha) is not None:
+        return None
     source_review, _historical = engine.candidate_review_evidence(
         source_run.id, source_candidate_sha
     )

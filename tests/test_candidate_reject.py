@@ -40,12 +40,21 @@ from saberops.candidate_lifecycle import (
     REJECTION_EVENT_TYPE,
     can_reject_candidate,
     find_matching_rejection_event,
+    identical_rejected_candidate,
     project_candidate_state,
 )
 from saberops.capacity.loop import run_scheduler_loop
 from saberops.cli import main
 from saberops.db import Database
-from saberops.jobs.models import JobState
+from saberops.jobs import store
+from saberops.jobs.models import (
+    Job,
+    JobRequirements,
+    JobRole,
+    JobState,
+    Priority,
+    WaitingReason,
+)
 from saberops.jobs.service import (
     get_job,
     job_status_view,
@@ -78,6 +87,7 @@ from saberops.models import (
 )
 from saberops.paths import owner_state_dir
 from saberops.plan_runner import lane_touches_for_run, submit_plan_file
+from saberops.review_carry import candidate_patch_id
 from saberops.service import OrchestratorService
 
 _CREATED = "2026-09-24T10:00:00+00:00"
@@ -241,6 +251,51 @@ def _git_repo(path: Path) -> tuple[str, str, str]:
     _git("branch", "-f", "r3c-candidate", candidate)
     _git("checkout", "-q", base)
     return str(repo), base, candidate
+
+
+def _commit_feature_change(path: Path, base: str, text: str, message: str) -> str:
+    """Commit ``text`` into ``feature.txt`` on top of ``base``; return the new SHA.
+
+    A different message produces a different commit SHA for the same change,
+    which is how the patch-id identity rule (N19, ADR-0124) is exercised.
+    """
+
+    def _git(*args: str) -> str:
+        return subprocess.run(
+            ["git", "-C", str(path), *args],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+
+    _git("checkout", "-q", base)
+    (path / "feature.txt").write_text(text, encoding="utf-8")
+    _git("add", ".")
+    _git(
+        "-c", "user.email=r3c@test", "-c", "user.name=r3c", "commit", "-qm", message
+    )
+    return _git("rev-parse", "HEAD")
+
+
+def _identity_job(job_id: str, repo: str, base: str) -> Job:
+    return Job(
+        job_id=job_id,
+        idempotency_key=None,
+        caller_id="owner",
+        repo=repo,
+        base_ref="HEAD",
+        base_sha=base,
+        goal="n19 identity probe",
+        acceptance=None,
+        requirements=JobRequirements(role=JobRole.BUILD),
+        priority=Priority.NORMAL,
+        state=JobState.QUEUED,
+        waiting_reason=WaitingReason.NEW,
+        preemptions=0,
+        created_at=_CREATED,
+        updated_at=_CREATED,
+        request_digest="digest-" + job_id,
+    )
 
 
 def _seed_eligible(
@@ -624,6 +679,60 @@ def test_k_reads_alone_add_no_rejection_event(tmp_path: Path) -> None:
     assert project_candidate_state(fresh, "run-k").state is CandidateState.READY
 
 
+def test_l_identical_rejection_identity_spans_the_job(tmp_path: Path) -> None:
+    """N19: rejection identity is the same commit or the same change, per job.
+
+    Extends ``test_c_reject_scoped_to_exact_candidate`` (the same rejection
+    scoping rule) because that test proves a rejection never covers another
+    candidate on the same run; this one proves the job-wide rule that makes a
+    rejection survive a successor run -- including a change committed afresh
+    under a different SHA, matched by ``git patch-id --stable`` -- which the
+    run-scoped test cannot express.
+    """
+    repo, base, first = _git_repo(tmp_path / "repo-l")
+    repo_path = Path(repo)
+    same_change = _commit_feature_change(
+        repo_path, base, "candidate\n", "the same change, committed again"
+    )
+    other_change = _commit_feature_change(
+        repo_path, base, "something else\n", "a genuinely different correction"
+    )
+    assert len({first, same_change, other_change}) == 3
+    assert candidate_patch_id(repo_path, base, same_change) == candidate_patch_id(
+        repo_path, base, first
+    )
+    assert candidate_patch_id(repo_path, base, other_change) != candidate_patch_id(
+        repo_path, base, first
+    )
+
+    db = _db(tmp_path / "identity")
+    db.db_path.parent.mkdir(parents=True, exist_ok=True)
+    store.insert_job(db, _identity_job("job-identity", repo, base))
+    store.mark_dispatched(db, "job-identity", "run-identity-a")
+    store.append_run_to_job(db, "job-identity", "run-identity-b")
+    _seed_run(db, "run-identity-a", base, repo=repo)
+    _seed_run(db, "run-identity-b", base, repo=repo)
+    _event_id, inserted = db.record_candidate_rejection_once("run-identity-a", first)
+    assert inserted is True
+
+    # The same change under a different commit is still the rejected change.
+    match = identical_rejected_candidate(db, "run-identity-b", same_change)
+    assert match is not None
+    assert match.run_id == "run-identity-a"
+    assert match.candidate_sha == first
+    assert match.patch_id == candidate_patch_id(repo_path, base, first)
+    # The exact rejected commit matches by identity, with no patch id needed.
+    exact = identical_rejected_candidate(db, "run-identity-b", first)
+    assert exact is not None and exact.candidate_sha == first
+    # A genuinely different correction is not identical.
+    assert identical_rejected_candidate(db, "run-identity-b", other_change) is None
+    # Another job's rejection never governs this job's candidate.
+    store.insert_job(db, _identity_job("job-other", repo, base))
+    store.mark_dispatched(db, "job-other", "run-other")
+    _seed_run(db, "run-other", base, repo=repo)
+    assert identical_rejected_candidate(db, "run-other", same_change) is None
+
+
 # ---------------------------------------------------------------------------
 # --- folded from tests/test_h50_reject_with_note.py (H50) ---
 # ---------------------------------------------------------------------------
@@ -805,6 +914,15 @@ def test_mcp_reject_delivers_the_note_and_the_job_finishes(rig: RigEnvironment) 
     assert notes[0].delivered is True
     assert notes[0].delivered_run_id == successor
 
+    # A genuine correction is still acceptable: the successor candidate is a
+    # different change and passes the ordinary owner-acceptance path.
+    corrected = project_candidate_state(db, successor)
+    assert corrected.state is CandidateState.REVIEWED
+    assert corrected.candidate_sha != before.candidate_sha
+    accepted = AcceptEngine(db=db).accept_run(successor)
+    assert accepted.accepted is True
+    assert accepted.final_sha == corrected.candidate_sha
+
 
 @pytest.mark.packaged_routing_default
 def test_cli_reject_delivers_the_note_and_the_job_finishes(
@@ -859,6 +977,130 @@ def test_reject_delivers_a_note_already_recorded_on_the_job(rig: RigEnvironment)
     assert [note.body for note in notes] == [MARKER]
     assert notes[0].delivered is True
     assert notes[0].delivered_run_id == successor
+
+
+@pytest.mark.packaged_routing_default
+def test_reject_then_no_change_continuation_is_never_acceptable(
+    rig: RigEnvironment,
+) -> None:
+    """N19: a rejection is never satisfied by the identical change.
+
+    Extends ``test_reject_delivers_the_note_and_the_job_finishes`` (the same
+    reject-with-note resume flow) because that test's fake worker commits a
+    genuine correction and asserts the happy outcome this regression must keep
+    proving the other way; only the worker's no-change behaviour differs, so a
+    separate test is needed for the opposite outcome.
+
+    The owner rejects a reviewed candidate with a note, the continuation makes
+    no change, and the inherited commit is identical to the rejected one.  It
+    must never be offered as a candidate, never carry a review, and never be
+    acceptable; the job reports that the correction made no change, with the
+    note, and waits for the owner.
+    """
+    db, job, source = _succeed_job(rig, "Add the N19 no-change correction feature line")
+    rejected = project_candidate_state(db, source.id)
+    assert rejected.state in {CandidateState.READY, CandidateState.REVIEWED}
+    assert rejected.candidate_sha is not None
+    rejected_sha = rejected.candidate_sha
+
+    prompt_log = rig.root / "n19-prompts.jsonl"
+    reviewer_log = rig.root / "n19-reviewer-prompts.jsonl"
+    rig.set_worker_mode("commit", prompt_log=prompt_log, no_commit=True)
+    rig.set_reviewer_verdict("PASS", prompt_log=reviewer_log)
+
+    payload = OrchestratorService(db=db).reject_job(job.job_id, note=MARKER)
+    successor = str(payload["run_id"])
+    assert successor != source.id
+
+    run = rig.wait_for_run(successor, timeout=90.0)
+    run_scheduler_loop(
+        db, once=True, readiness_service=ReadinessService.for_owner_state(owner_state_dir())
+    )
+
+    # The no-change correction is not offered: the identical commit did not
+    # become a candidate of the successor run.
+    assert run.status is RunStatus.FAILED, run.result_summary
+    assert project_candidate_state(db, successor).state is None
+    summary = run.result_summary or ""
+    assert "no change" in summary.lower(), summary
+    assert rejected_sha[:8] in summary, summary
+    assert MARKER in summary, summary
+
+    # The job reports the no-change outcome and waits for the owner.
+    finished = get_job(db, job.job_id)
+    assert finished is not None
+    assert finished.state is JobState.FAILED
+    assert finished.current_run_id == successor
+
+    # No review was dispatched or carried for the identical change.
+    review_dispatches = [
+        dispatch
+        for dispatch in db.get_dispatch_evidence_for_run(successor)
+        if dispatch.stage is DispatchStage.REVIEW
+    ]
+    assert review_dispatches == []
+    assert db.get_reviews_for_run(successor) == []
+    assert db.get_events_by_type(successor, "review_carried") == []
+
+    # Acceptance refuses with the clear reason before touching the target.
+    head_before = subprocess.run(
+        ["git", "-C", str(rig.repo), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    eligibility = AcceptEngine(db=db).check_accept_eligibility(successor)
+    assert eligibility.eligible is False
+    blocker = _rejection_blocker(eligibility.checks)
+    assert blocker is not None and blocker.status == "fail"
+    assert "no change" in blocker.reason.lower()
+    with pytest.raises(RuntimeError, match="identical to the candidate"):
+        AcceptEngine(db=db).accept_run(successor)
+    head_after = subprocess.run(
+        ["git", "-C", str(rig.repo), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    assert head_after == head_before == rig.base_sha
+    assert db.get_events_by_type(successor, "run_accepted") == []
+
+
+@pytest.mark.packaged_routing_default
+def test_refresh_never_republishes_a_rejected_change(rig: RigEnvironment) -> None:
+    """N19: a refresh cannot republish the change the owner rejected.
+
+    Extends ``test_reject_then_no_change_continuation_is_never_acceptable``
+    (the same identity rule through the other publishing surface) because that
+    test covers a continuation, while a refresh creates its own run and commit;
+    the shared rule -- identical commit or stable patch id -- is what both must
+    enforce, so this cannot be asserted from the continuation test.
+    """
+    from saberops.refresh import refresh_candidate
+
+    db, job, source = _succeed_job(rig, "Add the N19 refresh-after-reject feature line")
+    rejected = project_candidate_state(db, source.id)
+    assert rejected.state is CandidateState.REVIEWED
+    assert rejected.candidate_sha is not None
+
+    OrchestratorService(db=db).reject_candidate(source.id)
+    assert project_candidate_state(db, source.id).state is CandidateState.REJECTED
+
+    # The candidate goes stale, then the owner explicitly refreshes it.
+    (rig.repo / "owner.txt").write_text("owner moved the target\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(rig.repo), "add", "owner.txt"], check=True)
+    subprocess.run(
+        ["git", "-C", str(rig.repo), "commit", "-m", "owner moves target"], check=True
+    )
+    with pytest.raises(RuntimeError, match="identical to candidate"):
+        refresh_candidate(rig.service(), source.id)
+
+    # The rejected candidate and its evidence stay untouched and unacceptable.
+    projection = project_candidate_state(db, source.id)
+    assert projection.state is CandidateState.REJECTED
+    assert projection.candidate_sha == rejected.candidate_sha
+    unchanged = get_job(db, job.job_id)
+    assert unchanged is not None and unchanged.current_run_id == source.id
 
 
 @pytest.mark.packaged_routing_default
