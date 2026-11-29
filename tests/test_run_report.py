@@ -2,12 +2,22 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import sqlite3
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
+import pytest
+from lifecycle_rig import RigEnvironment, build_lifecycle_rig
+
 from saberops.cli import main as orch_main
-from saberops.db import Database
+from saberops.db import Database, current_iso_timestamp
+from saberops.jobs.models import Job, JobState
+from saberops.jobs.service import get_job, job_status_view, review_refusal_view, submit_job
+from saberops.mcp.tools import ServerContext, build_default_registry
+from saberops.model_access.readiness_service import ReadinessService
 from saberops.models import (
     Attempt,
     AttemptStatus,
@@ -16,6 +26,8 @@ from saberops.models import (
     DispatchReason,
     DispatchRole,
     DispatchStage,
+    Handoff,
+    PhaseKind,
     ProviderUsage,
     ReviewResult,
     ReviewVerdict,
@@ -26,6 +38,7 @@ from saberops.models import (
     WorkerResult,
 )
 from saberops.observability import new_dispatch_evidence, update_dispatch_from_result
+from saberops.observability.phase_telemetry import mark_phase_unknown
 from saberops.observability.run_report import (
     REPORT_SCHEMA,
     UNKNOWN,
@@ -35,6 +48,7 @@ from saberops.observability.run_report import (
     render_monitor_frame,
     render_report_text,
 )
+from saberops.paths import owner_state_dir
 from saberops.telemetry import persist_worker_usage
 
 _CREATED = "2026-09-23T10:00:00+00:00"
@@ -740,3 +754,559 @@ def test_full_gate_receipt_projects_failed_and_invalid_timestamps(tmp_path: Path
     assert receipt["verdict"] == "FAIL"
     assert receipt["duration_seconds"] == UNKNOWN
     assert "[FAIL] full_gate_receipt" in render_report_text(report)
+
+
+# ---------------------------------------------------------------------------
+# --- folded from tests/test_h51_review_refusal_surfaces.py (H51) ---
+# ---------------------------------------------------------------------------
+
+def _tick(db: Database) -> None:
+    from saberops.capacity.loop import run_scheduler_loop
+
+    readiness = ReadinessService.for_owner_state(owner_state_dir())
+    run_scheduler_loop(db, once=True, readiness_service=readiness)
+
+
+def _refused_job(rig: RigEnvironment) -> str:
+    db = rig.db()
+    submitted = submit_job(db, repo=rig.repo, goal="Surface a refused review")
+    _tick(db)
+    job = get_job(db, submitted.job.job_id)
+    assert job is not None and job.current_run_id is not None
+    run = rig.wait_for_run(job.current_run_id, timeout=60.0)
+    assert run.status is RunStatus.FAILED, run.result_summary
+    _tick(db)
+    return submitted.job.job_id
+
+
+@pytest.mark.packaged_routing_default
+def test_review_unavailable_reaches_wait_job_and_job_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A quota-blocked reviewer names the cause and the owner's next action."""
+    rig = build_lifecycle_rig(tmp_path, monkeypatch, reviewer_remaining=0)
+    db = rig.db()
+    job_id = _refused_job(rig)
+
+    job = get_job(db, job_id)
+    assert job is not None
+    assert job.state is JobState.FAILED
+
+    view = job_status_view(db, job)
+    assert view["reason"] and "quota" in view["reason"].lower(), view["reason"]
+    review = view["review"]
+    assert review["verdict"] == ReviewVerdict.REVIEW_UNAVAILABLE.value
+    assert review["reason"] == "quota"
+    assert review["next_action"]
+
+    context = ServerContext(
+        db_path=db.db_path,
+        questions_store=owner_state_dir() / "questions.json",
+    )
+    registry = build_default_registry(context)
+    waited = registry.call("wait_job", {"job_id": job_id, "timeout_seconds": 0})
+    assert waited["outcome"] == "final"
+    assert waited["job"]["state"] == JobState.FAILED.value
+    assert waited["job"]["review"]["reason"] == "quota"
+    assert "quota" in waited["guidance"].lower()
+    assert "resume_job" in waited["guidance"]
+    assert waited["result"]["review"] == waited["job"]["review"]
+
+    fetched = registry.call("get_job", {"job_id": job_id})
+    assert fetched["result"]["review"]["verdict"] == (
+        ReviewVerdict.REVIEW_UNAVAILABLE.value
+    )
+
+
+@pytest.mark.packaged_routing_default
+class _RefusalDB:
+    """The two durable reads the refusal projection makes."""
+
+    def __init__(
+        self,
+        review: ReviewResult,
+        skips: list[dict[str, Any]] | None = None,
+    ) -> None:
+        self._review = review
+        self._skips = skips or []
+
+    def get_reviews_for_run(self, run_id: str) -> list[ReviewResult]:
+        assert run_id == self._review.run_id
+        return [self._review]
+
+    def get_events_by_type(self, run_id: str, event_type: str) -> list[Any]:
+        assert event_type == "review_candidate_skipped"
+        return [SimpleNamespace(payload=dict(skip)) for skip in self._skips]
+
+
+def _job(state: JobState = JobState.FAILED) -> Job:
+    return Job.from_dict(
+        {
+            "job_id": "job_h51",
+            "caller_id": "orchestrator",
+            "repo": "/tmp/repo",
+            "base_ref": "HEAD",
+            "base_sha": "0" * 40,
+            "goal": "surface a refused review",
+            "requirements": {},
+            "state": state.value,
+            "failure_reason": "RUN_FAILED" if state is JobState.FAILED else None,
+            "current_run_id": "run_h51",
+            "run_ids": ["run_h51"],
+        }
+    )
+
+
+def _review(
+    verdict: ReviewVerdict,
+    *,
+    summary: str = "No reviewer available",
+    details: str = "",
+) -> ReviewResult:
+    return ReviewResult(
+        id="rev_h51",
+        run_id="run_h51",
+        provider="",
+        model="",
+        verdict=verdict,
+        summary=summary,
+        details=details,
+        created_at=current_iso_timestamp(),
+    )
+
+
+@pytest.mark.packaged_routing_default
+@pytest.mark.parametrize(
+    ("review", "skips", "reason"),
+    [
+        (
+            _review(ReviewVerdict.REVIEW_UNAVAILABLE),
+            [{"provider": "anthropic", "model": "claude-sonnet", "reason": "quota_blocked"}],
+            "quota",
+        ),
+        (
+            _review(ReviewVerdict.REVIEW_UNAVAILABLE),
+            [{"provider": "codex", "model": "gpt-6", "reason": "same_model_as_worker"}],
+            "no_independent_reviewer",
+        ),
+        (
+            _review(ReviewVerdict.REVIEW_UNAVAILABLE),
+            [],
+            "no_independent_reviewer",
+        ),
+        (
+            _review(
+                ReviewVerdict.REVIEW_EXECUTION_FAILED,
+                summary="Reviewer execution failed (no usable verdict produced)",
+                details="- anthropic / claude-sonnet (status=TIMEOUT, error=TIMEOUT)",
+            ),
+            [{"provider": "anthropic", "model": "claude-sonnet", "reason": "provider_unavailable"}],
+            "timeout",
+        ),
+        (
+            _review(
+                ReviewVerdict.REVIEW_EXECUTION_FAILED,
+                summary="Reviewer execution failed (no usable verdict produced)",
+                details="- anthropic / claude-sonnet (status=FAILED, error=non-zero exit)",
+            ),
+            [{"provider": "anthropic", "model": "claude-sonnet", "reason": "provider_unavailable"}],
+            "execution_failed",
+        ),
+        (
+            _review(ReviewVerdict.REVIEW_UNAVAILABLE),
+            [
+                {
+                    "provider": "anthropic",
+                    "model": "claude-sonnet",
+                    "reason": "provider_readiness_not_ready",
+                }
+            ],
+            "unavailable",
+        ),
+    ],
+)
+def test_refusal_categories_name_the_owner_action(
+    review: ReviewResult,
+    skips: list[dict[str, Any]],
+    reason: str,
+) -> None:
+    """Each refusal kind says why and what the owner does next."""
+    view = review_refusal_view(_RefusalDB(review, skips), _job())
+    assert view is not None
+    assert view["reason"] == reason
+    assert view["next_action"]
+    if skips:
+        assert skips[0]["provider"] in view["detail"]
+
+
+@pytest.mark.packaged_routing_default
+@pytest.mark.parametrize(
+    "verdict", [ReviewVerdict.PASS, ReviewVerdict.BLOCK, ReviewVerdict.PASS_WITH_BACKLOG]
+)
+def test_a_substantive_review_is_not_a_refusal(verdict: ReviewVerdict) -> None:
+    assert review_refusal_view(_RefusalDB(_review(verdict)), _job()) is None
+
+
+# ---------------------------------------------------------------------------
+# --- folded from tests/test_h24_one_projection.py (H24) ---
+# ---------------------------------------------------------------------------
+
+_H24_CREATED = "2026-11-24T09:00:00+00:00"
+
+
+_H24_COMPLETED = "2026-11-24T09:05:00+00:00"
+
+
+_RUN_ID = "run_h24"
+
+
+_CANDIDATE = "cand-a"
+
+
+_REPAIR_HEAD = "cand-b"
+
+
+_CHECKPOINT = "checkpoint-sha"
+
+
+def _recorded_run(db: Database) -> None:
+    """Record one run with the evidence every kept view reads."""
+    db.create_run(
+        Run(
+            id=_RUN_ID,
+            task="one projection",
+            target_repo=str(db.db_path.parent),
+            base_commit="base-sha",
+            tier=Tier.T1,
+            training_allowed=True,
+            gate_command="make check",
+            status=RunStatus.RUNNING,
+            created_at=_H24_CREATED,
+            final_attempt_id=f"{_RUN_ID}_a2",
+            project_id="proj_h24",
+            config_json=json.dumps({"provider_override": "test", "model_override": "worker"}),
+        )
+    )
+    db.create_attempt(
+        Attempt(
+            id=f"{_RUN_ID}_a1",
+            run_id=_RUN_ID,
+            attempt_number=1,
+            provider="test",
+            model="worker",
+            worktree_path=str(db.db_path.parent),
+            branch_name="attempt-a",
+            status=AttemptStatus.FAILED,
+            base_sha="base-sha",
+            commit_sha=_CANDIDATE,
+            interruption_reason="QUOTA_EXHAUSTED",
+            created_at=_H24_CREATED,
+            completed_at=_H24_COMPLETED,
+        )
+    )
+    db.create_attempt(
+        Attempt(
+            id=f"{_RUN_ID}_a2",
+            run_id=_RUN_ID,
+            attempt_number=2,
+            provider="other",
+            model="other-model",
+            worktree_path=str(db.db_path.parent),
+            branch_name="attempt-b",
+            status=AttemptStatus.SUCCESS,
+            base_sha="base-sha",
+            commit_sha=_CANDIDATE,
+            created_at=_H24_CREATED,
+            completed_at=_H24_COMPLETED,
+        )
+    )
+    db.create_attempt(
+        Attempt(
+            id=f"{_RUN_ID}_a3",
+            run_id=_RUN_ID,
+            attempt_number=3,
+            provider="other",
+            model="other-model",
+            worktree_path=str(db.db_path.parent),
+            branch_name="attempt-c",
+            status=AttemptStatus.FAILED,
+            base_sha=_CANDIDATE,
+            commit_sha=_REPAIR_HEAD,
+            created_at=_H24_CREATED,
+            completed_at=_H24_COMPLETED,
+        )
+    )
+    db.create_worker_checkpoint(
+        WorkerCheckpoint(
+            id="checkpoint-1",
+            run_id=_RUN_ID,
+            source_attempt_id=f"{_RUN_ID}_a1",
+            source_base_sha="base-sha",
+            checkpoint_sha=_CHECKPOINT,
+            reason="quota",
+            changed_paths=("src/app.py",),
+            created_at=_H24_CREATED,
+        )
+    )
+    db.create_handoff(
+        Handoff(
+            id="handoff-1",
+            run_id=_RUN_ID,
+            kind="handoff_full",
+            version=1,
+            content="resume from the checkpoint",
+            created_at=_H24_CREATED,
+        )
+    )
+    review_dispatch = new_dispatch_evidence(
+        run_id=_RUN_ID,
+        association_id="rev-1",
+        attempt_id=f"{_RUN_ID}_a2",
+        review_id="rev-1",
+        stage=DispatchStage.REVIEW,
+        role=DispatchRole.CHECK,
+        tier=Tier.T1,
+        dispatch_reason=DispatchReason.INITIAL_IMPLEMENTATION,
+        requested_provider="test",
+        requested_model="reviewer",
+        task="review the candidate",
+    )
+    db.create_dispatch_evidence(review_dispatch)
+    update_dispatch_from_result(
+        review_dispatch,
+        WorkerResult(
+            provider="test",
+            model="reviewer",
+            status=AttemptStatus.SUCCESS,
+            summary="reviewed",
+            stdout="",
+            stderr="",
+            actual_provider="test",
+            actual_model="reviewer",
+            outcome=DispatchOutcome.UNKNOWN,
+            commit_sha=_CANDIDATE,
+        ),
+    )
+    db.update_dispatch_evidence(review_dispatch)
+    persist_worker_usage(
+        db,
+        run_id=_RUN_ID,
+        association_id="rev-1",
+        attempt_id=f"{_RUN_ID}_a2",
+        review_id="rev-1",
+        stage=DispatchStage.REVIEW,
+        tier=Tier.T1,
+        provider="test",
+        model="reviewer",
+        prompt_bytes=10,
+        transport="stdin",
+        result=WorkerResult(
+            provider="test",
+            model="reviewer",
+            status=AttemptStatus.SUCCESS,
+            summary="reviewed",
+            stdout="",
+            stderr="",
+            actual_provider="test",
+            actual_model="reviewer",
+            outcome=DispatchOutcome.UNKNOWN,
+        ),
+    )
+    db.create_check(
+        CheckResult(
+            id="chk-1",
+            attempt_id=f"{_RUN_ID}_a3",
+            gate_command="make check",
+            exit_code=1,
+            stdout="",
+            stderr="FAILED tests/test_app.py::test_greeting - 1 failed",
+            passed=False,
+            created_at=_H24_COMPLETED,
+        )
+    )
+    db.create_review(
+        ReviewResult(
+            id="rev-1",
+            run_id=_RUN_ID,
+            provider="test",
+            model="reviewer",
+            verdict=ReviewVerdict.PASS,
+            summary="looks right",
+            details="reviewer detail line",
+            created_at=_H24_COMPLETED,
+        )
+    )
+    db.record_event(_RUN_ID, "run_started", payload={})
+    db.record_event(_RUN_ID, "gate_failed", attempt_id=f"{_RUN_ID}_a3", payload={})
+    db.record_event(
+        _RUN_ID,
+        "run_accepted",
+        payload={"candidate_sha": _CANDIDATE, "final_branch": "main"},
+    )
+
+
+def test_kept_views_state_the_same_facts(tmp_path: Path) -> None:
+    from saberops.mcp.tools import _catch_up_check, _catch_up_review, _catch_up_switch
+
+    db = Database(tmp_path / "state.db")
+    _recorded_run(db)
+    report = build_run_report(db, _RUN_ID)
+
+    # The candidate is the run's frozen final attempt, never "the latest commit".
+    assert report["identity"]["candidate_sha"] == _CANDIDATE
+    assert report["identity"]["candidate_source"] == "final_attempt"
+
+    # The failed check assessed the repair head, not the accepted candidate.
+    check = report["gate"]["checks"][-1]
+    assert check["assessed_commit"] == _REPAIR_HEAD
+    assert check["assessed_current_candidate"] is False
+    assert check["passed"] is False
+    assert "1 failed" in check["output_excerpt"]
+
+    # The review assessed the candidate through its REVIEW dispatch row.
+    review = report["review"]["round_detail"][-1]
+    assert review["assessed_commit"] == _CANDIDATE
+    assert review["assessed_current_candidate"] is True
+    assert review["summary_excerpt"] == "looks right"
+    assert review["carried"] is False
+
+    # catch_up reads exactly these facts, not its own copies.
+    assert _catch_up_check(report, _CANDIDATE) == {
+        "check_id": "chk-1",
+        "attempt_id": f"{_RUN_ID}_a3",
+        "assessed_commit": _REPAIR_HEAD,
+        "assessed_current_candidate": False,
+        "passed": False,
+        "skipped": False,
+        "gate_command": "make check",
+        "exit_code": 1,
+        "excerpt": check["output_excerpt"],
+    }
+    assert _catch_up_review(report, _CANDIDATE) == {
+        "review_id": "rev-1",
+        "assessed_commit": _CANDIDATE,
+        "assessed_current_candidate": True,
+        "verdict": "PASS",
+        "provider": "test",
+        "model": "reviewer",
+        "created_at": _H24_COMPLETED,
+        "excerpt": "looks right",
+        "carried": False,
+        "carried_from_review_id": None,
+    }
+    switch = _catch_up_switch(report)
+    assert switch is not None
+    assert switch["reason"] == "QUOTA_EXHAUSTED"
+    assert switch["from"]["attempt_id"] == f"{_RUN_ID}_a1"
+    assert switch["to"]["attempt_id"] == f"{_RUN_ID}_a2"
+    assert switch["checkpoint_sha"] == _CHECKPOINT
+    assert switch["continued_from_checkpoint"] is False
+    assert switch["work_location_preserved"] is True
+
+    # report text and the live frame are rendered from the same mapping.
+    text = render_report_text(report)
+    assert f"candidate_sha     {_CANDIDATE} (final_attempt)" in text
+    assert "[FAIL] exit=1" in text
+    assert "verdicts     PASS" in text
+    frame = render_monitor_frame(report, now_iso=_H24_COMPLETED)
+    assert f"Run {_RUN_ID}  [RUNNING]" in frame
+    assert "Pipeline worker=0x" in frame
+    assert "acceptance=ACCEPTED" in frame
+
+    # Deterministic: the same store yields byte-identical canonical JSON.
+    assert canonical_report_json(report) == canonical_report_json(build_run_report(db, _RUN_ID))
+
+
+def test_report_evidence_carries_the_retired_snapshot_facts(tmp_path: Path) -> None:
+    db = Database(tmp_path / "state.db")
+    _recorded_run(db)
+    bindings = [{"ref": "read_file"}, {"ref": "write_file"}]
+    digest = hashlib.sha256(
+        json.dumps(
+            sorted(bindings, key=lambda item: item["ref"]),
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+    ).hexdigest()
+    run = db.get_run(_RUN_ID)
+    assert run is not None
+    with sqlite3.connect(db.db_path) as conn:
+        conn.execute(
+            "UPDATE runs SET tool_contract_json = ?, tool_contract_digest = ? WHERE id = ?",
+            (
+                json.dumps({"schema_version": 1, "bindings": bindings, "digest": digest}),
+                digest,
+                _RUN_ID,
+            ),
+        )
+        conn.commit()
+    mark_phase_unknown(
+        db,
+        run_id=_RUN_ID,
+        phase=PhaseKind.REVIEW,
+        source_kind="test",
+        notes="no boundary in this fixture",
+    )
+
+    evidence = build_run_report(db, _RUN_ID)["evidence"]
+
+    assert [row["id"] for row in evidence["candidate_lineage"]] == [
+        f"{_RUN_ID}_a1",
+        f"{_RUN_ID}_a2",
+        f"{_RUN_ID}_a3",
+    ]
+    assert len(evidence["dispatches"]) == 1
+    assert evidence["dispatches"][0]["review_id"] == "rev-1"
+    assert [row["id"] for row in evidence["review_evidence"]] == ["rev-1"]
+    assert evidence["review_evidence"][0]["details"] == "reviewer detail line"
+    assert evidence["project_scope"] is None
+    assert evidence["continuation"]["checkpoint_count"] == 1
+    assert evidence["continuation"]["handoffs"][0]["byte_count"] == len(
+        "resume from the checkpoint"
+    )
+    assert evidence["frozen_tool_contract"] is not None
+    assert evidence["frozen_tool_contract"]["digest"] == digest
+    assert evidence["phases"]["summary"]["REVIEW"]["UNKNOWN"] == 1
+    assert evidence["phases"]["rows"][0]["status"] == "UNKNOWN"
+    completeness = evidence["completeness"]
+    assert completeness["dispatch_count"] == 1
+    assert completeness["usage_row_count"] == 1
+    assert completeness["dispatch_contract_complete"] is True
+    assert completeness["usage_association_complete"] is True
+    assert completeness["reconstruction_complete"] is True
+
+
+def test_terminal_status_comes_from_the_canonical_set(tmp_path: Path) -> None:
+    """The follow view and the report agree on every terminal status."""
+    db = Database(tmp_path / "state.db")
+    db.create_run(
+        Run(
+            id="run_preempted",
+            task="preempted",
+            target_repo=str(tmp_path),
+            base_commit="base-sha",
+            tier=Tier.T1,
+            training_allowed=True,
+            gate_command="true",
+            status=RunStatus.PREEMPTED,
+            created_at=_H24_CREATED,
+            completed_at=_H24_COMPLETED,
+        )
+    )
+    report = build_run_report(db, "run_preempted")
+    assert report["lifecycle"]["status"] == "PREEMPTED"
+    assert is_terminal_report(report) is True
+
+
+def test_unused_trace_and_phase_readers_are_gone() -> None:
+    from saberops import db as db_module
+
+    for name in (
+        "get_attempt_trace",
+        "get_attempt_traces_for_run",
+        "get_tool_effects_for_run",
+        "get_worker_activations_for_run",
+        "get_phase_observation",
+    ):
+        assert not hasattr(db_module.Database, name)
