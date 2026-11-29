@@ -39,29 +39,56 @@ from __future__ import annotations
 import json
 import os
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
-from collections.abc import Iterator
+import time
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from lifecycle_rig import RigEnvironment, build_lifecycle_rig
 
 from saberops.accept import AcceptEligibility, AcceptResult
-from saberops.db import Database
+from saberops.capacity.loop import run_scheduler_loop
+from saberops.db import Database, current_iso_timestamp
+from saberops.jobs import store as job_store
+from saberops.jobs.models import JobState
+from saberops.jobs.service import (
+    JobNotFoundError,
+    cancel_job,
+    get_job,
+    job_status_view,
+    note_job,
+    steering_notes,
+    submit_job,
+)
+from saberops.mcp.errors import InvalidParamsError
+from saberops.mcp.evidence import EvidenceRoots
+from saberops.mcp.lease import OrchestratorLease
+from saberops.mcp.ledger import EventLedger
+from saberops.mcp.tools import ServerContext, build_default_registry
+from saberops.model_access.readiness_service import ReadinessService
 from saberops.models import (
     Attempt,
     AttemptStatus,
     CheckResult,
+    HealthState,
+    ManagerState,
+    OrchEvent,
     ReviewResult,
     ReviewVerdict,
     Run,
     RunStatus,
+    SupervisionRecord,
     Tier,
     WorkerCandidate,
 )
+from saberops.nudge import NUDGE_FLAG_ENV, NUDGE_NOTE_BODY, nudging_enabled
+from saberops.orchestrator import Orchestrator
 from saberops.owner_actions import (
     ACTION_CANDIDATE_MISMATCH_REASON,
     ACTION_RUN_MISMATCH_REASON,
@@ -90,6 +117,7 @@ from saberops.owner_actions import (
     summarize_owner_actions,
 )
 from saberops.ownership import ProcessIdentity, current_boot_id
+from saberops.paths import owner_state_dir
 from saberops.sandbox.isolation import SESSION_AUTHORITY_ENV, SessionAuthority
 from saberops.service import OrchestratorService
 
@@ -1915,3 +1943,683 @@ def test_owner_session_child_still_executes_review(
     assert _event_ids(db, "run-auth7", OWNER_ACTION_COMPLETED_EVENT) != []
 
 
+# ---------------------------------------------------------------------------
+# --- folded from tests/test_f13_steering.py (F13) ---
+# ---------------------------------------------------------------------------
+
+MARKER = "STEERING-MARKER-4f13: use the existing retry helper; do not add a new one."
+
+
+@pytest.fixture()
+def rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> RigEnvironment:
+    return build_lifecycle_rig(tmp_path, monkeypatch)
+
+
+def _wait_for_first_attempt(
+    db: Database, run_id: str, *, timeout: float = 20.0
+) -> list[Attempt]:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        attempts = db.get_attempts_for_run(run_id)
+        if attempts:
+            return attempts
+        time.sleep(0.05)
+    raise AssertionError(f"no attempt started for run {run_id} within {timeout}s")
+
+
+def _wait_for_logged_prompt(path: Path, *, timeout: float = 20.0) -> None:
+    """Wait until attempt 1 has read its mode and logged its prompt.
+
+    The fake CLI resolves its mode at process start and logs the prompt before
+    it blocks on the rig's release file, so a log entry proves attempt 1 is
+    live with the mode it already read.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if path.is_file() and path.stat().st_size > 0:
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"no worker prompt logged to {path} within {timeout}s")
+
+
+def _write_worker_control(
+    rig: RigEnvironment,
+    mode: str,
+    *,
+    prompt_log: Path,
+    wait_file: Path,
+    exit_code: int | None = None,
+) -> None:
+    """Drive the fake CLI through its control file only.
+
+    The rig's ``set_worker_mode`` also exports ``ORCH_FAKE_WORKER_MODE``; that
+    environment value is inherited by the whole detached run, so it cannot
+    change between attempts.  This test switches modes mid-run, so the control
+    file (read by each worker process at start) is authoritative here.
+    """
+    rig.monkeypatch.delenv("ORCH_FAKE_WORKER_MODE", raising=False)
+    control = rig.state_home / "saberops" / "fake-worker-mode.json"
+    control.parent.mkdir(parents=True, exist_ok=True)
+    payload: dict[str, object] = {
+        "mode": mode,
+        "prompt_log": str(prompt_log),
+        "wait_file": str(wait_file),
+        "wait_timeout_seconds": 45,
+    }
+    if exit_code is not None:
+        payload["exit_code"] = exit_code
+    control.write_text(json.dumps(payload), encoding="utf-8")
+
+
+@pytest.mark.packaged_routing_default
+def test_note_job_validates_and_records_pending(rig: RigEnvironment) -> None:
+    """A note on a live job is durable, pending, and refuses invalid input."""
+    db = rig.db()
+    submitted = submit_job(db, repo=rig.repo, goal="steering note validation")
+    job_id = submitted.job.job_id
+
+    note = note_job(db, job_id, MARKER)
+    assert note.note_id > 0
+    assert note.delivered is False
+    recorded = steering_notes(db, job_id)
+    assert [item.body for item in recorded] == [MARKER]
+
+    with pytest.raises(ValueError):
+        note_job(db, job_id, "   ")
+    with pytest.raises(ValueError):
+        note_job(db, job_id, "x" * 4001)
+    with pytest.raises(JobNotFoundError):
+        note_job(db, "job-missing", MARKER)
+
+    cancel_job(db, job_id, run_canceller=lambda _run_id: False)
+    with pytest.raises(ValueError, match="no worker attempt remains"):
+        note_job(db, job_id, "too late")
+
+
+@pytest.mark.packaged_routing_default
+def test_notes_read_is_empty_when_the_store_predates_the_table(
+    rig: RigEnvironment,
+) -> None:
+    """A legacy store without the notes table reads as zero notes, not an error."""
+    db = rig.db()
+    submitted = submit_job(db, repo=rig.repo, goal="legacy notes read")
+    job = get_job(db, submitted.job.job_id)
+    assert job is not None
+
+    with sqlite3.connect(str(db.owner_db.db_path)) as conn:
+        conn.execute("DROP TABLE job_steering_notes")
+        conn.commit()
+
+    assert steering_notes(db, job.job_id) == ()
+    assert job_status_view(db, job)["steering_notes"] == []
+
+
+@pytest.mark.packaged_routing_default
+def test_running_job_note_is_delivered_once_at_next_attempt(rig: RigEnvironment) -> None:
+    """A note sent while attempt 1 runs appears once, in attempt 2's prompt."""
+    db = rig.db()
+    prompt_log = rig.root / "worker-prompts.jsonl"
+    release_first = rig.root / "release-first-attempt"
+    submitted = submit_job(db, repo=rig.repo, goal="Add a steering note feature line")
+
+    # Attempt 1 crashes after the rig releases it, so a second attempt runs.
+    _write_worker_control(
+        rig, "crash", prompt_log=prompt_log, wait_file=release_first, exit_code=7
+    )
+    readiness = ReadinessService.for_owner_state(owner_state_dir())
+    tick = run_scheduler_loop(db, once=True, readiness_service=readiness)
+    assert tick is not None and tick.ran and tick.dispatched == 1
+
+    job = get_job(db, submitted.job.job_id)
+    assert job is not None and job.current_run_id is not None
+    run_id = job.current_run_id
+    first_attempts = _wait_for_first_attempt(db, run_id)
+    assert first_attempts[0].status in {AttemptStatus.RUNNING, AttemptStatus.FAILED}
+    _wait_for_logged_prompt(prompt_log)
+
+    note = note_job(db, job.job_id, MARKER)
+
+    # The note existed while attempt 1 was live; only the next attempt carries it.
+    _write_worker_control(rig, "commit", prompt_log=prompt_log, wait_file=release_first)
+    release_first.write_text("go", encoding="utf-8")
+
+    run = rig.wait_for_run(run_id, timeout=60.0)
+    assert run.status == RunStatus.COMPLETED, run.result_summary
+
+    attempts = db.get_attempts_for_run(run_id)
+    assert len(attempts) >= 2, [a.status for a in attempts]
+    delivered_attempt = attempts[1]
+
+    prompts = [
+        json.loads(line)["prompt"]
+        for line in prompt_log.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert prompts, "the fake worker recorded no prompt"
+    assert sum(prompt.count(MARKER) for prompt in prompts) == 1
+    assert MARKER in prompts[-1]
+
+    recorded = steering_notes(db, job.job_id)
+    assert len(recorded) == 1
+    assert recorded[0].note_id == note.note_id
+    assert recorded[0].delivered is True
+    assert recorded[0].delivered_run_id == run_id
+    assert recorded[0].delivered_attempt_id == delivered_attempt.id
+
+    events = db.get_complete_events_for_run(run_id)
+    delivery = [
+        event
+        for event in events
+        if event.event_type == "steering_notes_delivered"
+        and event.attempt_id == delivered_attempt.id
+    ]
+    assert len(delivery) == 1
+    assert delivery[0].payload is not None
+    assert delivery[0].payload["note_ids"] == [note.note_id]
+
+    # catch_up shows the same single delivery from a fresh read-only context.
+    context = ServerContext(
+        db_path=db.db_path,
+        questions_store=rig.root / "questions.json",
+        config_ledger_path=rig.root / "config.jsonl",
+        evidence=EvidenceRoots(roots=(rig.root,)),
+        ledger=EventLedger(rig.root / "events.jsonl"),
+        lease=OrchestratorLease(rig.root / "lease.json"),
+    )
+    registry = build_default_registry(context)
+    caught_up = registry.call("catch_up", {"job_id": job.job_id})
+    notes_view = caught_up["steering_notes"]
+    assert len(notes_view) == 1
+    assert notes_view[0]["text"] == MARKER
+    assert notes_view[0]["delivered"] is True
+    assert notes_view[0]["delivered_attempt_id"] == delivered_attempt.id
+
+
+@pytest.mark.packaged_routing_default
+def test_note_job_over_mcp_then_catch_up(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The MCP note_job tool records a pending note that catch_up reports."""
+    rig = build_lifecycle_rig(tmp_path, monkeypatch)
+    db = rig.db()
+    submitted = submit_job(db, repo=rig.repo, goal="mcp steering note")
+    job_id = submitted.job.job_id
+    lease = OrchestratorLease(tmp_path / "lease.json", holder="test", pid=1)
+    lease.acquire()
+    context = ServerContext(
+        db_path=db.db_path,
+        questions_store=tmp_path / "questions.json",
+        config_ledger_path=tmp_path / "config.jsonl",
+        evidence=EvidenceRoots(roots=(tmp_path,)),
+        ledger=EventLedger(tmp_path / "events.jsonl"),
+        lease=lease,
+    )
+    registry = build_default_registry(context)
+
+    payload = registry.call("note_job", {"job_id": job_id, "text": MARKER})
+    assert payload["job_id"] == job_id
+    assert payload["note"]["delivered"] is False
+    assert "next attempt" in payload["delivery"]
+
+    caught_up = registry.call("catch_up", {"job_id": job_id})
+    assert [note["text"] for note in caught_up["steering_notes"]] == [MARKER]
+    assert caught_up["steering_notes"][0]["delivered"] is False
+
+    with pytest.raises(InvalidParamsError):
+        registry.call("note_job", {"job_id": job_id, "text": "   "})
+
+
+# ---------------------------------------------------------------------------
+# --- folded from tests/test_f14_nudge.py (F14) ---
+# ---------------------------------------------------------------------------
+
+@pytest.fixture()
+def _f14_rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> RigEnvironment:
+    return build_lifecycle_rig(tmp_path, monkeypatch)
+
+
+def _live_job(_f14_rig: RigEnvironment) -> tuple[Database, str, str, str]:
+    """A RUNNING job bound to a RUNNING run with a live supervision record."""
+    db = _f14_rig.db()
+    job = submit_job(db, repo=_f14_rig.repo, goal="idle job for the nudge lane").job
+    run_id = f"run-f14-{job.job_id.rsplit('-', 1)[-1]}"
+    now = current_iso_timestamp()
+    db.create_run(
+        Run(
+            id=run_id,
+            task="idle job for the nudge lane",
+            target_repo=str(_f14_rig.repo),
+            base_commit=_f14_rig.base_sha,
+            tier=Tier.T1,
+            training_allowed=False,
+            gate_command=_f14_rig.gate_command,
+            status=RunStatus.RUNNING,
+            created_at=now,
+        )
+    )
+    job_store.mark_dispatched(db, job.job_id, run_id)
+    attempt_id = f"att-{run_id}"
+    db.upsert_supervision(
+        SupervisionRecord(
+            run_id=run_id,
+            supervisor_identity="test-owner",
+            supervisor_state="attached",
+            worker_pid=None,
+            provider="codex",
+            model="gpt-5.6-terra",
+            started_at=now,
+            last_activity_at=now,
+            health_state=HealthState.HEALTHY,
+            health_reason="monitor_active",
+            current_package_id=None,
+            current_attempt_id=attempt_id,
+            deadline_at=None,
+            transcript_path=None,
+            wake_condition=None,
+            manager_state=ManagerState.ATTACHED,
+            updated_at=now,
+        )
+    )
+    return db, job.job_id, run_id, attempt_id
+
+
+def _idle_hook(
+    db: Database, run_id: str, attempt_id: str
+) -> tuple[Callable[[float], None], Callable[[], None]]:
+    """The engine's own soft-inactivity callback for one live attempt."""
+    hooks = Orchestrator(db=db)._worker_activity_hooks(
+        run_id, attempt_id, "codex", "gpt-5.6-terra"
+    )
+    on_stdout, on_stderr, on_stall, on_resume = hooks
+    return on_stall, on_resume
+
+
+def _nudge_events(db: Database, run_id: str) -> list[OrchEvent]:
+    return db.get_events_by_type(run_id, "job_nudged")
+
+
+@pytest.mark.packaged_routing_default
+def test_nudging_is_off_unless_the_flag_is_truthy(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(NUDGE_FLAG_ENV, raising=False)
+    assert nudging_enabled() is False
+    for raw in ("0", "off", "false", "", "  "):
+        monkeypatch.setenv(NUDGE_FLAG_ENV, raw)
+        assert nudging_enabled() is False
+    for raw in ("1", "true", "YES", "on"):
+        monkeypatch.setenv(NUDGE_FLAG_ENV, raw)
+        assert nudging_enabled() is True
+
+
+@pytest.mark.packaged_routing_default
+def test_record_nudge_note_spends_the_single_nudge(
+    _f14_rig: RigEnvironment,
+) -> None:
+    """The store lets exactly one automatic note through per job."""
+    db, job_id, run_id, attempt_id = _live_job(_f14_rig)
+
+    first = job_store.record_nudge_note(
+        db, job_id, run_id=run_id, attempt_id=attempt_id, body=NUDGE_NOTE_BODY
+    )
+    second = job_store.record_nudge_note(
+        db, job_id, run_id=run_id, attempt_id=attempt_id, body="another continue"
+    )
+
+    assert first is not None
+    assert second is None
+    assert [note.body for note in steering_notes(db, job_id)] == [NUDGE_NOTE_BODY]
+    with pytest.raises(ValueError):
+        job_store.record_nudge_note(
+            db, "other-job", run_id=run_id, body="x" * 4001
+        )
+
+
+@pytest.mark.packaged_routing_default
+def test_flag_off_keeps_attention_and_writes_no_note(
+    _f14_rig: RigEnvironment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without the flag the idle worker still goes straight to attention."""
+    monkeypatch.delenv(NUDGE_FLAG_ENV, raising=False)
+    db, job_id, run_id, attempt_id = _live_job(_f14_rig)
+    on_stall, _ = _idle_hook(db, run_id, attempt_id)
+
+    on_stall(301.0)
+
+    supervision = db.get_supervision(run_id)
+    assert supervision is not None
+    assert supervision.manager_state is ManagerState.ATTENTION_REQUIRED
+    assert supervision.health_state is HealthState.UNCERTAIN
+    assert steering_notes(db, job_id) == ()
+    assert _nudge_events(db, run_id) == []
+    job = get_job(db, job_id)
+    assert job is not None
+    assert job_status_view(db, job)["activity"] == "needs_attention"
+    stalled = db.get_events_by_type(run_id, "worker_stalled")
+    assert len(stalled) == 1
+    assert stalled[0].payload is not None
+    assert stalled[0].payload["nudged"] is False
+
+
+@pytest.mark.packaged_routing_default
+def test_first_stall_nudges_once_and_keeps_the_job_running(
+    _f14_rig: RigEnvironment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first live-but-idle stall spends the one nudge instead of attention."""
+    monkeypatch.setenv(NUDGE_FLAG_ENV, "1")
+    db, job_id, run_id, attempt_id = _live_job(_f14_rig)
+    on_stall, _ = _idle_hook(db, run_id, attempt_id)
+
+    on_stall(301.0)
+
+    notes = steering_notes(db, job_id)
+    assert [note.body for note in notes] == [NUDGE_NOTE_BODY]
+    assert notes[0].delivered is False
+
+    events = _nudge_events(db, run_id)
+    assert len(events) == 1
+    assert events[0].payload is not None
+    assert events[0].payload["note_id"] == notes[0].note_id
+    assert events[0].payload["job_id"] == job_id
+    assert events[0].payload["delivery"] == "next_attempt"
+
+    job_events = [event for event in job_store.list_events(db, job_id) if event["kind"] == "nudged"]
+    assert len(job_events) == 1
+
+    supervision = db.get_supervision(run_id)
+    assert supervision is not None
+    assert supervision.manager_state is ManagerState.ATTACHED
+    assert supervision.health_state is HealthState.UNCERTAIN
+    assert supervision.health_reason is not None
+    assert "one automatic nudge sent" in supervision.health_reason
+
+    job = get_job(db, job_id)
+    assert job is not None
+    assert job_status_view(db, job)["activity"] == "running"
+    stalled = db.get_events_by_type(run_id, "worker_stalled")
+    assert len(stalled) == 1
+    assert stalled[0].payload is not None
+    assert stalled[0].payload["nudged"] is True
+
+
+@pytest.mark.packaged_routing_default
+def test_second_stall_goes_straight_to_attention(
+    _f14_rig: RigEnvironment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After a resume, the next stall never nudges again."""
+    monkeypatch.setenv(NUDGE_FLAG_ENV, "1")
+    db, job_id, run_id, attempt_id = _live_job(_f14_rig)
+    on_stall, on_resume = _idle_hook(db, run_id, attempt_id)
+
+    on_stall(301.0)
+    on_resume()
+    on_stall(305.0)
+
+    assert len(steering_notes(db, job_id)) == 1
+    assert len(_nudge_events(db, run_id)) == 1
+    supervision = db.get_supervision(run_id)
+    assert supervision is not None
+    assert supervision.manager_state is ManagerState.ATTENTION_REQUIRED
+    job = get_job(db, job_id)
+    assert job is not None
+    assert job_status_view(db, job)["activity"] == "needs_attention"
+    stalled = db.get_events_by_type(run_id, "worker_stalled")
+    assert [event.payload["nudged"] for event in stalled if event.payload] == [True, False]
+
+
+@pytest.mark.packaged_routing_default
+def test_ordinary_run_without_a_job_is_never_nudged(
+    _f14_rig: RigEnvironment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A non-job run keeps today's attention behaviour even with the flag on."""
+    monkeypatch.setenv(NUDGE_FLAG_ENV, "1")
+    db = _f14_rig.db()
+    now = current_iso_timestamp()
+    run_id = "run-f14-no-job"
+    db.create_run(
+        Run(
+            id=run_id,
+            task="plain run",
+            target_repo=str(_f14_rig.repo),
+            base_commit=_f14_rig.base_sha,
+            tier=Tier.T1,
+            training_allowed=False,
+            gate_command=_f14_rig.gate_command,
+            status=RunStatus.RUNNING,
+            created_at=now,
+        )
+    )
+    attempt_id = "att-run-f14-no-job"
+    db.upsert_supervision(
+        SupervisionRecord(
+            run_id=run_id,
+            supervisor_identity="test-owner",
+            supervisor_state="attached",
+            worker_pid=None,
+            provider="codex",
+            model="gpt-5.6-terra",
+            started_at=now,
+            last_activity_at=now,
+            health_state=HealthState.HEALTHY,
+            health_reason="monitor_active",
+            current_package_id=None,
+            current_attempt_id=attempt_id,
+            deadline_at=None,
+            transcript_path=None,
+            wake_condition=None,
+            manager_state=ManagerState.ATTACHED,
+            updated_at=now,
+        )
+    )
+    on_stall, _ = _idle_hook(db, run_id, attempt_id)
+
+    on_stall(301.0)
+
+    assert _nudge_events(db, run_id) == []
+    supervision = db.get_supervision(run_id)
+    assert supervision is not None
+    assert supervision.manager_state is ManagerState.ATTENTION_REQUIRED
+
+
+@pytest.mark.packaged_routing_default
+def test_nudge_is_refused_for_a_finished_run(
+    _f14_rig: RigEnvironment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only a RUNNING run can be nudged; a terminal run raises attention."""
+    monkeypatch.setenv(NUDGE_FLAG_ENV, "1")
+    db, job_id, run_id, attempt_id = _live_job(_f14_rig)
+    db.update_run(
+        run_id,
+        RunStatus.COMPLETED,
+        completed_at=current_iso_timestamp(),
+        result_summary="finished",
+    )
+    on_stall, _ = _idle_hook(db, run_id, attempt_id)
+
+    on_stall(301.0)
+
+    assert steering_notes(db, job_id) == ()
+    assert _nudge_events(db, run_id) == []
+
+
+def _f14_write_worker_control(
+    _f14_rig: RigEnvironment, mode: str, *, prompt_log: Path, wait_file: Path
+) -> None:
+    _f14_rig.monkeypatch.delenv("ORCH_FAKE_WORKER_MODE", raising=False)
+    control = _f14_rig.state_home / "saberops" / "fake-worker-mode.json"
+    control.parent.mkdir(parents=True, exist_ok=True)
+    control.write_text(
+        json.dumps(
+            {
+                "mode": mode,
+                "prompt_log": str(prompt_log),
+                "wait_file": str(wait_file),
+                "wait_timeout_seconds": 45,
+                "exit_code": 7,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+@pytest.mark.packaged_routing_default
+def test_nudged_idle_worker_resumes_and_receives_the_continue(
+    _f14_rig: RigEnvironment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """End to end: a live idle job is nudged once and its next attempt carries it."""
+    monkeypatch.setenv(NUDGE_FLAG_ENV, "1")
+    db = _f14_rig.db()
+    prompt_log = _f14_rig.root / "worker-prompts.jsonl"
+    release = _f14_rig.root / "release-idle-attempt"
+    submitted = submit_job(db, repo=_f14_rig.repo, goal="Add the idle-resume feature line")
+
+    # Attempt 1 starts, logs its prompt, then blocks silently on the release
+    # file: a live worker with no output, which is the F14 trigger.
+    _f14_write_worker_control(_f14_rig, "crash", prompt_log=prompt_log, wait_file=release)
+    readiness = ReadinessService.for_owner_state(owner_state_dir())
+    tick = run_scheduler_loop(db, once=True, readiness_service=readiness)
+    assert tick is not None and tick.ran and tick.dispatched == 1
+
+    job = get_job(db, submitted.job.job_id)
+    assert job is not None and job.current_run_id is not None
+    run_id = job.current_run_id
+    deadline = time.monotonic() + 20.0
+    attempt_id = ""
+    while time.monotonic() < deadline:
+        attempts = db.get_attempts_for_run(run_id)
+        if attempts:
+            attempt_id = attempts[0].id
+            break
+        time.sleep(0.05)
+    assert attempt_id
+    deadline = time.monotonic() + 20.0
+    while time.monotonic() < deadline and not (
+        prompt_log.is_file() and prompt_log.stat().st_size > 0
+    ):
+        time.sleep(0.05)
+    assert prompt_log.is_file() and prompt_log.stat().st_size > 0
+
+    on_stall, _ = _idle_hook(db, run_id, attempt_id)
+    on_stall(301.0)
+    assert len(steering_notes(db, job.job_id)) == 1
+
+    # Attempt 1 (already resolved to crash) fails; attempt 2 reads "commit" and
+    # carries the pending continue note in its prompt.
+    _f14_write_worker_control(_f14_rig, "commit", prompt_log=prompt_log, wait_file=release)
+    release.write_text("go", encoding="utf-8")
+
+    run = _f14_rig.wait_for_run(run_id, timeout=90.0)
+    assert run.status == RunStatus.COMPLETED, run.result_summary
+
+    from saberops.jobs.service import reconcile_jobs
+
+    def run_status(run_id_: str) -> RunStatus | None:
+        stored = db.get_run(run_id_)
+        return stored.status if stored is not None else None
+
+    reconcile_jobs(db, run_status=run_status)
+
+    attempts = db.get_attempts_for_run(run_id)
+    assert len(attempts) >= 2, [attempt.status for attempt in attempts]
+    assert attempts[1].status is AttemptStatus.SUCCESS
+    prompts = [
+        json.loads(line)["prompt"]
+        for line in prompt_log.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert prompts
+    assert sum(prompt.count(NUDGE_NOTE_BODY) for prompt in prompts) == 1
+    assert NUDGE_NOTE_BODY in prompts[-1]
+
+    notes = steering_notes(db, job.job_id)
+    assert len(notes) == 1
+    assert notes[0].delivered is True
+    assert notes[0].delivered_attempt_id == attempts[1].id
+    assert len(_nudge_events(db, run_id)) == 1
+    final_job = get_job(db, submitted.job.job_id)
+    assert final_job is not None
+    assert final_job.state is JobState.SUCCEEDED
+
+
+@pytest.mark.packaged_routing_default
+# ---------------------------------------------------------------------------
+# B3 D19: healthy lanes never flash needs-attention on a transient projection
+# ---------------------------------------------------------------------------
+
+
+def test_transient_monitor_attention_is_not_owner_attention(
+    _f14_rig: RigEnvironment,
+) -> None:
+    """QUIET/AMBIGUOUS_BUSY/TERMINATING are continuing states, not attention.
+
+    The monitor writes UNCERTAIN + ATTENTION_REQUIRED while a live worker is
+    between output samples or terminating.  Reading that as owner attention is
+    what made healthy lanes flash ``needs-attention`` for 1-3 s before their
+    candidate landed.
+    """
+    db, job_id, run_id, _attempt_id = _live_job(_f14_rig)
+    assert db.update_supervision_health(
+        run_id,
+        health_state=HealthState.UNCERTAIN,
+        health_reason="attention: ambiguous_busy continuing (not stall-confirmed)",
+        manager_state=ManagerState.ATTENTION_REQUIRED,
+    )
+    job = get_job(db, job_id)
+    assert job is not None
+    assert job_status_view(db, job)["activity"] == "running"
+
+
+@pytest.mark.packaged_routing_default
+def test_worker_stall_attention_still_surfaces(_f14_rig: RigEnvironment) -> None:
+    """The durable output-quiet stall remains the owner-attention path."""
+    db, job_id, run_id, attempt_id = _live_job(_f14_rig)
+    on_stall, _on_resume = _idle_hook(db, run_id, attempt_id)
+    on_stall(301.0)
+
+    job = get_job(db, job_id)
+    assert job is not None
+    assert job_status_view(db, job)["activity"] == "needs_attention"
+
+
+@pytest.mark.packaged_routing_default
+def test_terminal_run_handoff_never_flashes_attention(
+    _f14_rig: RigEnvironment,
+) -> None:
+    """A released owner after a terminal run is normal handoff bookkeeping."""
+    import os
+
+    from saberops.models import RunStatus
+    from saberops.ownership import ProcessIdentity
+
+    db, job_id, run_id, _attempt_id = _live_job(_f14_rig)
+    identity = ProcessIdentity.for_pid(os.getpid())
+    assert identity is not None
+    owner = db.claim_execution_owner(run_id, identity=identity)
+    db.update_run(run_id, RunStatus.COMPLETED)
+    assert db.release_execution_owner(
+        run_id, owner_id=owner.owner_id, generation=owner.generation
+    )
+
+    job = get_job(db, job_id)
+    assert job is not None and job.state is JobState.RUNNING
+    assert job_status_view(db, job)["activity"] == "running"
+
+
+@pytest.mark.packaged_routing_default
+def test_dead_owner_on_a_running_run_still_needs_attention(
+    _f14_rig: RigEnvironment,
+) -> None:
+    """The safety hold itself is not weakened by the transient-state fix."""
+    import os
+
+    from saberops.ownership import ProcessIdentity
+
+    db, job_id, run_id, _attempt_id = _live_job(_f14_rig)
+    identity = ProcessIdentity.for_pid(os.getpid())
+    assert identity is not None
+    owner = db.claim_execution_owner(run_id, identity=identity)
+    assert db.release_execution_owner(
+        run_id, owner_id=owner.owner_id, generation=owner.generation
+    )
+
+    job = get_job(db, job_id)
+    assert job is not None
+    view = job_status_view(db, job)
+    assert view["activity"] == "needs_attention"
+    assert view["reason"] == "execution owner is dead; worker safety is being checked"
