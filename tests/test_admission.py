@@ -18,6 +18,8 @@ from saberops.capacity.admission import (
     reserve_pct,
     score,
 )
+from saberops.capacity.ledger import record_owner_quota
+from saberops.capacity.store import owner_connection
 from saberops.control_plane.plans import (
     PlanSet,
     PoolMember,
@@ -43,6 +45,8 @@ from saberops.control_plane.quota_policy import (
     QUOTA_EVIDENCE_REQUIRED,
     QUOTA_EXCLUDED_UNTIL_RESET,
 )
+from saberops.db import Database
+from saberops.dispatch import control_plane_decision
 from saberops.jobs.models import JobRequirements, JobRole
 from saberops.models import QuotaState, RoutingState, WorkerCandidate
 
@@ -1427,3 +1431,171 @@ def test_resolve_candidate_chain_drops_snapshot_gemini_route() -> None:
     assert [(c.provider, c.model) for c in chain] == [
         ("opencode", "opencode-go/deepseek-v4-flash")
     ]
+
+
+# ---------------------------------------------------------------------------
+# --- folded from tests/test_n7_red_line_refresh.py (N7) ---
+# ---------------------------------------------------------------------------
+
+_NOW = datetime(2026, 11, 22, 12, 0, 0, tzinfo=UTC)
+
+
+class _Adapter:
+    def max_prompt_bytes(self) -> int:
+        return 200_000
+
+    def prompt_transport_for(self, prompt_bytes: int) -> str:
+        return "stdin"
+
+    def instruction_compatibility(self, model: str) -> str:
+        return "FULL"
+
+    def is_available(self) -> bool:
+        return True
+
+
+def _policy() -> ControlPlanePolicy:
+    return ControlPlanePolicy(
+        provider_policies={
+            "codex": ProviderPolicy("codex", ProviderPolicyState.ALLOWED),
+        },
+        quota_pools={},
+        content_hash="n7-policy",
+        plans=PlanSet(
+            accounts={},
+            postures={
+                "codex": PostureRecord(
+                    "codex", "A", ttl_days=30, verified_on=_NOW.date().isoformat()
+                )
+            },
+            pool_plans={
+                "chatgpt-plus": PoolPlan(
+                    pool_id="chatgpt-plus",
+                    members=(PoolMember(route="codex", multiplier=1.0),),
+                    windows=(Window(id="5h", duration_min=300),),
+                    mode="STRICT",
+                    red_line_pct=15.0,
+                    overage_possible=False,
+                )
+            },
+        ),
+    )
+
+
+def _seed_tipped_pool(db: Database, *, charges: int = 10) -> None:
+    """Owner observation at 100 %, then ten 8 % synthetic charges after it.
+
+    Nine settled charges leave 28 %; the next dispatch's own 8 % projected
+    cost is what crosses the 15 % line, which is exactly the report's shape.
+    """
+    observed_at = _NOW - timedelta(minutes=5)
+    record_owner_quota(
+        db,
+        "codex",
+        "chatgpt-plus",
+        100.0,
+        (_NOW + timedelta(hours=3)).isoformat(),
+        source="OWNER",
+        now=observed_at,
+    )
+    with owner_connection(db) as conn:
+        for index in range(charges):
+            conn.execute(
+                "INSERT INTO capacity_reservations (id, run_id, job_id, route,"
+                " pool_id, window_id, multiplier, size_bucket, cost_pct, spread_pct,"
+                " state, total_tokens, created_at, settled_at) VALUES"
+                " (?, ?, ?, 'codex/gpt-5', 'chatgpt-plus', '5h', 1.0, 'M',"
+                " 8.0, 4.0, 'SETTLED', NULL, ?, ?)",
+                (
+                    f"res_n7_{index}",
+                    f"run_n7_{index}",
+                    f"job_n7_{index}",
+                    (_NOW - timedelta(minutes=4, seconds=index)).isoformat(),
+                    (_NOW - timedelta(minutes=4, seconds=index)).isoformat(),
+                ),
+            )
+        conn.commit()
+
+
+def _decide(db: Database, policy: ControlPlanePolicy) -> Any:
+    from saberops.capacity.snapshot import effective_quota_states
+
+    return control_plane_decision(
+        candidate=WorkerCandidate("codex", "gpt-5"),
+        adapter=_Adapter(),  # type: ignore[arg-type]
+        training_allowed=True,
+        quota_states=effective_quota_states(db, now=_NOW),
+        prompt_bytes=100,
+        policy=policy,
+        db=db,
+        now=_NOW,
+    )
+
+
+def test_red_line_tipped_by_charges_exposes_ledger_and_offers_probe(
+    tmp_path: Path,
+) -> None:
+    """The refusal says 100 % because it omits the charges; N7 exposes them."""
+    db = Database(tmp_path / "n7.db")
+    policy = _policy()
+    _seed_tipped_pool(db)
+
+    decision = _decide(db, policy)
+
+    assert decision.eligible is False
+    assert decision.exclusion_reason == "RED_LINE_5H"
+    assert decision.capacity is not None
+    assert decision.capacity["observed_remaining_pct"] == pytest.approx(100.0)
+    assert decision.capacity["prior_charges_pct"] == pytest.approx(80.0)
+    assert decision.capacity["remaining_after_charges_pct"] == pytest.approx(20.0)
+    assert decision.capacity["projected_cost_pct"] == pytest.approx(8.0)
+    assert decision.capacity["reserve_pct"] == pytest.approx(0.0)
+    assert decision.capacity["needs_probe"] is True
+    payload = decision.as_payload()
+    assert payload["capacity"] == decision.capacity
+
+
+def test_tipped_red_line_probe_payload_is_durable_evidence(tmp_path: Path) -> None:
+    """N7-observability: the pre-probe charge terms survive the refresh."""
+    from saberops.dispatch import capacity_probe_event_payload
+
+    db = Database(tmp_path / "n7.db")
+    policy = _policy()
+    _seed_tipped_pool(db)
+    refused = _decide(db, policy)
+
+    payload = capacity_probe_event_payload(refused, "ran")
+
+    assert payload["provider"] == "codex"
+    assert payload["model"] == "gpt-5"
+    assert payload["reason"] == "RED_LINE_5H"
+    assert payload["probe_outcome"] == "ran"
+    capacity = payload["capacity"]
+    assert isinstance(capacity, dict)
+    assert capacity["prior_charges_pct"] == pytest.approx(80.0)
+    assert capacity["remaining_after_charges_pct"] == pytest.approx(20.0)
+    assert capacity["projected_cost_pct"] == pytest.approx(8.0)
+    assert capacity["red_line_pct"] == pytest.approx(15.0)
+    assert payload["quota"]["pool_id"] == "chatgpt-plus"
+
+
+def test_stale_evidence_probe_payload_names_the_exclusion() -> None:
+    """Item 5: a stale-evidence probe is named instead of staying invisible."""
+    from saberops.dispatch import capacity_probe_event_payload
+
+    class _Decision:
+        exclusion_reason = "QUOTA_EVIDENCE_REQUIRED"
+        capacity = {"needs_probe": True}
+
+        def as_payload(self) -> dict[str, Any]:
+            return {
+                "provider": "codex",
+                "model": "gpt-5",
+                "reason": self.exclusion_reason,
+                "capacity": self.capacity,
+            }
+
+    payload = capacity_probe_event_payload(_Decision(), "no-executable")
+    assert payload["evidence_state"] == "stale"
+    assert payload["probe_outcome"] == "no-executable"
+    assert payload["reason"] == "QUOTA_EVIDENCE_REQUIRED"
