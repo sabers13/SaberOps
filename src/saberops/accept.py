@@ -28,7 +28,6 @@ from saberops.git import GitManager, GitRefRaceError
 from saberops.models import (
     Attempt,
     AttemptStatus,
-    DispatchStage,
     GateScratchMode,
     ReviewResult,
     ReviewVerdict,
@@ -1271,39 +1270,24 @@ class AcceptEngine:
     ) -> tuple[ReviewResult | None, ReviewResult | None]:
         """Return ``(bound_review, historical_review)`` for ``candidate_sha``.
 
-        Matches :func:`saberops.candidate_lifecycle.project_candidate_state`:
-        only reviews linked to a ``REVIEW`` dispatch for ``candidate_sha``, or a
-        carried review recorded for exactly that candidate (ADR-0116), count as
-        current review evidence.  Any older/unbound review is returned solely as
-        historical context and never qualifies a new candidate.
+        Delegates to :func:`saberops.review_binding.candidate_review_binding`,
+        the one seam :func:`saberops.candidate_lifecycle.project_candidate_state`
+        and auto-accept also read: only reviews linked to a ``REVIEW`` dispatch
+        for ``candidate_sha``, or a carried review recorded for exactly that
+        candidate (ADR-0116), count as current review evidence.  Any
+        older/unbound review is returned solely as historical context and never
+        qualifies a new candidate.
         """
-        dispatches = [
-            dispatch
-            for dispatch in self.db.get_dispatch_evidence_for_run(run_id)
-            if dispatch.stage == DispatchStage.REVIEW
-            and dispatch.candidate_sha == candidate_sha
-        ]
-        bound_associations = {dispatch.association_id for dispatch in dispatches}
-        bound_review_ids = {
-            dispatch.review_id for dispatch in dispatches if dispatch.review_id
-        }
-        reviews = self.db.get_reviews_for_run(run_id)
-        bound_reviews = [
-            review
-            for review in reviews
-            if review.id in bound_associations or review.id in bound_review_ids
-        ]
-        if bound_reviews:
-            return bound_reviews[-1], None
-        # ADR-0116: a refresh that rebuilt the identical reviewed change
-        # carries the source passing review to this candidate.
-        from saberops.review_carry import carried_review_for
+        from saberops import review_binding
 
-        carried = carried_review_for(self.db, run_id, candidate_sha)
-        if carried is not None:
-            return carried.review, None
-        historical = reviews[-1] if reviews else None
-        return None, historical
+        binding = review_binding.candidate_review_binding(
+            self.db, run_id, candidate_sha
+        )
+        latest = binding.latest_bound
+        return (
+            latest.review if latest is not None else None,
+            binding.historical_review,
+        )
 
     def _accepted_payload_for_candidate(
         self, run_id: str, candidate_sha: str

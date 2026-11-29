@@ -30,6 +30,7 @@ from saberops.mcp.tools import (
 )
 from saberops.models import DispatchStage, Run, RunStatus, Tier
 from saberops.observability.run_report import build_run_report
+from saberops.review_binding import bound_review, candidate_review_binding
 from saberops.review_carry import candidate_patch_id, carried_review_for
 from saberops.run_creation import RunRequest, resolve_effective_run_config
 from saberops.service import RunOperationError
@@ -789,6 +790,16 @@ def test_refresh_sibling_and_accept_separately(
     )
     assert bound is not None and bound.id == carried.review.id
     assert historical is None
+    # The one review-binding seam reports the carried provenance and names the
+    # source review and run that justify it.
+    binding = bound_review(db, refreshed.id, new_attempt.commit_sha)
+    assert binding is not None
+    assert binding.review.id == carried.review.id
+    assert binding.provenance == "carried"
+    assert binding.source_ids == (old_reviews[-1].id, second.id)
+    assert candidate_review_binding(db, refreshed.id, new_attempt.commit_sha).bound_reviews == (
+        binding,
+    )
     # The refreshed gate still ran and its own receipt is what acceptance uses.
     assert payload["review_id"] == carried.review.id
     assert find_valid_receipt(

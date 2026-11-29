@@ -1,5 +1,5 @@
 {
-  "logic_lines": 186374,
+  "logic_lines": 186468,
   "suppression_comments": 383,
-  "reason": "H67/N19: job-wide identical-to-rejection identity, its accept/carry/refresh guards, ADR-0124 and the rig regression on top of H68"
+  "reason": "R1 review-binding seam: one module replaces the duplicated candidate-review predicate"
 }

@@ -68,8 +68,9 @@ refreshed gate, and changing review routing.
 - A design clash between two lanes that both pass their own tests no longer gets
   a second reviewer pass; the refreshed gate and the owner's acceptance remain
   the safeguards.
-- Evidence: `tests/test_e6_refresh.py` proves an identical refreshed change is
-  accepted with the carried review and no new review dispatch; a refreshed
+- Evidence: `tests/test_completion_delivery.py` proves an identical refreshed
+  change is accepted with the carried review and no new review dispatch; a
+  refreshed
   change whose patch id differs (a commit hook changes the candidate) gets a
   fresh review and a fresh REVIEW dispatch; a source with no review gets a fresh
   review; the refreshed run still holds its own gate check; and the run report

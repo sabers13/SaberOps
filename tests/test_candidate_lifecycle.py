@@ -45,6 +45,7 @@ from saberops.models import (
 from saberops.paths import owner_state_dir
 from saberops.provenance import NOTES_REF
 from saberops.review_adaptive import mandatory_review_decision
+from saberops.review_binding import bound_review, candidate_review_binding
 from saberops.terminal import get_transcript_path
 
 _CREATED = "2026-09-24T10:00:00+00:00"
@@ -342,6 +343,69 @@ def test_d_old_review_does_not_apply_to_new_candidate(tmp_path: Path) -> None:
     assert proj.candidate_sha == candidate_b
     assert proj.state is CandidateState.READY
     assert proj.verdict is None
+
+    # The one review-binding seam names the dispatch provenance of the bound
+    # review, and the unbound older review is history for B -- the same
+    # answer acceptance reports through its public evidence seam.
+    bound_a = bound_review(db, "run-d", candidate_a)
+    assert bound_a is not None
+    assert bound_a.review.id == "rev-d-a"
+    assert bound_a.provenance == "dispatch"
+    assert bound_a.source_ids == ("dispatch-rev-d-a",)
+    binding_b = candidate_review_binding(db, "run-d", candidate_b)
+    assert binding_b.bound_reviews == ()
+    assert binding_b.historical_review is not None
+    assert binding_b.historical_review.id == "rev-d-a"
+    assert AcceptEngine(db).candidate_review_evidence("run-d", candidate_b) == (
+        None,
+        binding_b.historical_review,
+    )
+
+
+def test_review_binding_is_the_one_seam_accept_projection_and_auto_accept_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Closest: ``test_c_substantive_review_preserves_verdict``.
+
+    That test proves one caller (the projection) sees a substantive bound
+    review; it cannot also prove acceptance and auto-accept read the same
+    evidence, because replacing the seam would invalidate its own setup.  This
+    test seeds one bound review and shows all three callers lose it together
+    when the seam is replaced, so no caller keeps a private copy of the
+    predicate.
+    """
+    from saberops import review_binding
+    from saberops.auto_accept import _review_evidence
+
+    db = _db(tmp_path)
+    base = _sha("base-seam")
+    candidate = _sha("candidate-seam")
+    _seed_run(db, "run-seam", base)
+    _gate_pass(db, "run-seam", "run-seam-a1", 1, candidate, base)
+    _review_dispatch(db, "run-seam", "rev-seam", candidate)
+    _review(db, "run-seam", "rev-seam", ReviewVerdict.PASS)
+    engine = AcceptEngine(db=db)
+
+    assert engine.candidate_review_evidence("run-seam", candidate)[0] is not None
+    assert project_candidate_state(db, "run-seam").state is CandidateState.REVIEWED
+    assert _review_evidence(engine, "run-seam", candidate)[0] is not None
+
+    calls: list[tuple[str, str]] = []
+
+    def no_binding(
+        seam_db: Database, run_id: str, candidate_sha: str
+    ) -> review_binding.CandidateReviewBinding:
+        calls.append((run_id, candidate_sha))
+        return review_binding.CandidateReviewBinding(
+            run_id=run_id, candidate_sha=candidate_sha
+        )
+
+    monkeypatch.setattr(review_binding, "candidate_review_binding", no_binding)
+
+    assert engine.candidate_review_evidence("run-seam", candidate) == (None, None)
+    assert project_candidate_state(db, "run-seam").state is CandidateState.READY
+    assert _review_evidence(engine, "run-seam", candidate)[0] is None
+    assert calls == [("run-seam", candidate)] * 3
 
 
 def test_e_matching_accept_is_accepted(tmp_path: Path) -> None:

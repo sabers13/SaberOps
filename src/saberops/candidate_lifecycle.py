@@ -126,7 +126,6 @@ from typing import TYPE_CHECKING
 from saberops.models import (
     AttemptStatus,
     CandidateState,
-    DispatchStage,
     OrchEvent,
     ReviewVerdict,
 )
@@ -664,47 +663,35 @@ def project_candidate_state(
                 review_required=_resolve_review_required(db, run_id),
             )
 
-    # Review evidence bound to the CURRENT candidate only.  Dispatch
-    # rows for older candidates (different candidate_sha) are ignored,
-    # as are non-REVIEW stages.  A carried review (ADR-0116) names the
-    # refreshed candidate itself, so it counts the same way.
-    from saberops.review_carry import carried_review_for
+    # Review evidence bound to the CURRENT candidate only.  Delegates to the
+    # one seam acceptance and auto-accept also read
+    # (:func:`saberops.review_binding.candidate_review_binding`): dispatch
+    # rows for older candidates (different candidate_sha) are ignored, as are
+    # non-REVIEW stages, and a carried review (ADR-0116) names the refreshed
+    # candidate itself.  An unbound older review is history, never approval.
+    from saberops import review_binding
 
-    dispatches = [
-        dispatch
-        for dispatch in db.get_dispatch_evidence_for_run(run_id)
-        if dispatch.stage == DispatchStage.REVIEW
-        and dispatch.candidate_sha == candidate_sha
+    binding = review_binding.candidate_review_binding(db, run_id, candidate_sha)
+    substantive = [
+        item
+        for item in binding.bound_reviews
+        if _is_substantive(item.review.verdict)
     ]
-    bound_associations = {dispatch.association_id for dispatch in dispatches}
-    bound_review_ids = {dispatch.review_id for dispatch in dispatches if dispatch.review_id}
-    reviews = db.get_reviews_for_run(run_id)
-    bound_reviews = [
-        review
-        for review in reviews
-        if review.id in bound_associations or review.id in bound_review_ids
-    ]
-    carried = None
-    if not bound_reviews:
-        carried = carried_review_for(db, run_id, candidate_sha)
-        if carried is not None:
-            bound_reviews.append(carried.review)
-    substantive = [review for review in bound_reviews if _is_substantive(review.verdict)]
     if substantive:
         latest = substantive[-1]
         evidence = [
             candidate_ref,
             *gate_refs,
-            f"review:{latest.id}",
-            f"verdict:{latest.verdict.value}",
+            f"review:{latest.review.id}",
+            f"verdict:{latest.review.verdict.value}",
         ]
-        if carried is not None and latest.id == carried.review.id:
-            evidence.append(f"carried-from:{carried.source_review_id}")
+        if latest.provenance == "carried" and latest.source_ids:
+            evidence.append(f"carried-from:{latest.source_ids[0]}")
         return CandidateProjection(
             run_id=run_id,
             candidate_sha=candidate_sha,
             state=CandidateState.REVIEWED,
-            verdict=latest.verdict,
+            verdict=latest.review.verdict,
             reason="substantive_review_completed",
             evidence=tuple(evidence),
             review_required=_resolve_review_required(db, run_id),
@@ -713,14 +700,7 @@ def project_candidate_state(
     # inconclusively (execution failure / unavailable) -- is settled,
     # not in flight.  Only dispatches with no completed review at all
     # for their association count as IN_REVIEW.
-    completed_ids = {review.id for review in bound_reviews}
-    in_flight = sorted(
-        dispatch.association_id
-        for dispatch in dispatches
-        if dispatch.association_id not in completed_ids
-        and (dispatch.review_id is None or dispatch.review_id not in completed_ids)
-    )
-    if in_flight:
+    if binding.in_flight_associations:
         return CandidateProjection(
             run_id=run_id,
             candidate_sha=candidate_sha,
@@ -730,7 +710,7 @@ def project_candidate_state(
             evidence=(
                 candidate_ref,
                 *gate_refs,
-                *(f"review_dispatch:{assoc}" for assoc in in_flight),
+                *(f"review_dispatch:{assoc}" for assoc in binding.in_flight_associations),
             ),
             review_required=_resolve_review_required(db, run_id),
         )
