@@ -19,6 +19,7 @@ so the evidence describes exactly the revision under review.
 
 from __future__ import annotations
 
+import ast
 import re
 from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
@@ -28,6 +29,7 @@ from saberops.gate_scope import (
     GateScopeError,
     check_test_retirement,
     check_write_scope,
+    collect_tests_from_sources,
     scan_weakening_directives,
 )
 from saberops.git import GitManager
@@ -134,6 +136,7 @@ def _search_evidence(worktree: Path, term: str) -> str:
 
 _CATCH_ALL_RE = re.compile(r"except\s*(?:\(\s*)?(?:BaseException|Exception)\b|except\s*:")
 _REMOVED_ASSERT_RE = re.compile(r"^\s*assert\b")
+_HUNK_START_RE = re.compile(r"^@@ -(?P<start>\d+)")
 
 
 def _is_test_path(path: str) -> bool:
@@ -169,6 +172,72 @@ def _diff_lines(
         elif line.startswith("-") and not line.startswith("---"):
             removed.setdefault(current, []).append(line[1:])
     return added, removed
+
+
+def _removed_line_numbers(
+    worktree: Path, base_commit: str, paths: Sequence[str] = ()
+) -> dict[str, list[tuple[int, str]]]:
+    """Removed lines per path with their old-side line number."""
+    command = ["git", "diff", "--unified=0", f"{base_commit}..HEAD"]
+    if paths:
+        command.extend(["--", *paths])
+    result = run_process(command, cwd=worktree, timeout=30.0)
+    if not result.passed:
+        return {}
+    removed: dict[str, list[tuple[int, str]]] = {}
+    current = ""
+    old_line = 0
+    for line in result.stdout.splitlines():
+        if line.startswith("+++ "):
+            current = line[6:] if line.startswith("+++ b/") else ""
+            continue
+        if line.startswith("@@"):
+            match = _HUNK_START_RE.match(line)
+            old_line = int(match.group("start")) if match else 0
+            continue
+        if not current:
+            continue
+        if line.startswith("-") and not line.startswith("---"):
+            removed.setdefault(current, []).append((old_line, line[1:]))
+            old_line += 1
+    return removed
+
+
+def _test_spans(source: str, path: str) -> dict[str, tuple[int, int]]:
+    """Old-side line span of every collected test node in one source."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return {}
+    spans: dict[str, tuple[int, int]] = {}
+    for node in tree.body:
+        if isinstance(
+            node, (ast.FunctionDef, ast.AsyncFunctionDef)
+        ) and node.name.startswith("test_"):
+            spans[f"{path}::{node.name}"] = (node.lineno, node.end_lineno or node.lineno)
+        elif isinstance(node, ast.ClassDef):
+            for child in node.body:
+                if isinstance(
+                    child, (ast.FunctionDef, ast.AsyncFunctionDef)
+                ) and child.name.startswith("test_"):
+                    spans[f"{path}::{node.name}::{child.name}"] = (
+                        child.lineno,
+                        child.end_lineno or child.lineno,
+                    )
+    return spans
+
+
+def _added_test_list(
+    added_tests: Sequence[str], base_sources: dict[str, str]
+) -> str:
+    listed: list[str] = []
+    for node in added_tests:
+        path = node.split("::", 1)[0]
+        if path not in base_sources:
+            listed.append(f"{node} (new test file {path})")
+        else:
+            listed.append(node)
+    return ", ".join(listed)
 
 
 def _source_at(worktree: Path, revision: str, path: str) -> str | None:
@@ -241,12 +310,47 @@ def _retirement_evidence(
     except GateScopeError as exc:
         return f"Test retirement: could not parse a changed test file ({exc})."
     parts = ["Test retirement (evidence only; ordinary fixes edit tests):"]
+    weakened = retirement.rewritten
+    extended: tuple[str, ...] = ()
+    if retirement.rewritten:
+        removed_lines = _removed_line_numbers(worktree, base_commit, test_paths)
+        weakening: set[str] = set()
+        for path, source in base_sources.items():
+            spans = _test_spans(source, path)
+            for node in retirement.rewritten:
+                span = spans.get(node)
+                if span is None:
+                    continue
+                start, end = span
+                if any(
+                    start <= line_no <= end and _REMOVED_ASSERT_RE.search(text)
+                    for line_no, text in removed_lines.get(path, [])
+                ):
+                    weakening.add(node)
+        weakened = tuple(node for node in retirement.rewritten if node in weakening)
+        extended = tuple(node for node in retirement.rewritten if node not in weakening)
     if retirement.removed:
         parts.append(f"- deleted tests: {', '.join(retirement.removed)}")
-    if retirement.rewritten:
+    if weakened:
         parts.append(
             "- rewritten test bodies (possible weakening): "
-            + ", ".join(retirement.rewritten)
+            + ", ".join(weakened)
+        )
+    if extended:
+        parts.append(
+            "- extended test bodies (no assert line removed): " + ", ".join(extended)
+        )
+    added_tests = tuple(
+        sorted(
+            set(collect_tests_from_sources(head_sources))
+            - set(collect_tests_from_sources(base_sources))
+        )
+    )
+    if added_tests:
+        parts.append(
+            "- added tests (each must name its closest existing test and why it "
+            "cannot be extended, in the worker report): "
+            + _added_test_list(added_tests, base_sources)
         )
     if not retirement.removed and not retirement.rewritten:
         parts.append("- no test was deleted or rewritten")
