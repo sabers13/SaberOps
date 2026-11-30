@@ -1,5 +1,5 @@
 {
-  "logic_lines": 194814,
+  "logic_lines": 194856,
   "suppression_comments": 400,
-  "reason": "H80: batch gate fakes stamp receipts from the receipt clock; pinned-clock regression"
+  "reason": "H78: a no-change rejection resumes from scratch as a new run"
 }
