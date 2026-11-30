@@ -258,7 +258,7 @@ def verify_resume_source(db: Database, parent_id: str) -> tuple[Run, Attempt]:
     attempts = db.get_attempts_for_run(parent.id)
     attempt = attempts[-1] if attempts else None
     if attempt is None or not attempt.commit_sha:
-        raise ResumeRefused("No committed candidate was saved. Use Retry to start again.")
+        raise ResumeRefused("No committed candidate was saved. Resume from scratch to start again.")
     sha = attempt.commit_sha
     if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha):
         raise ResumeRefused("The saved candidate identity is invalid.")

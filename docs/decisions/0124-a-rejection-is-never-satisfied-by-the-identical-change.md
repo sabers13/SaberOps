@@ -45,9 +45,19 @@ the owner's decision was about the change, not about the run row.
    `COMPLETED`.
 3. **The job reports the no-change outcome and waits for the owner.**  The run
    summary names the identical candidate and the rejected one, quotes the
-   rejection note, and tells the owner to reject again with a corrected note or
-   resume the job from scratch.  The job reconciles to `FAILED`, never to
-   `SUCCEEDED` with an acceptable candidate.
+   rejection note, and tells the owner to resume the job from scratch with a
+   corrected note.  The job reconciles to `FAILED`, never to `SUCCEEDED` with
+   an acceptable candidate.
+   *Amended by lane H78 (2026-11-30):* the summary originally also offered
+   "reject again", which never applied: a `FAILED` job is not rejectable
+   (ADR-0108 §6), and `from: last_candidate` refuses because the no-change run
+   saved no candidate of its own while the rejected candidate's one
+   continuation is already spent.  Resuming from scratch is the one recovery
+   path, and it is a genuinely fresh attempt: the retry and try-worker paths
+   drop the failed run's continuation reference, which had made the supervisor
+   hand back the failed continuation itself as the "new" run.  `resume_job`
+   refuses (`RESUME_NOT_STARTED`) rather than report a successor equal to the
+   failed source run.
 4. **Acceptance refuses the identical change anyway.**  The AcceptEngine's
    read-only eligibility checklist and its pre-mutation `accept_run` both
    refuse the identical candidate with the same reason, keyed on the existing

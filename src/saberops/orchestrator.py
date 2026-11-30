@@ -4622,8 +4622,8 @@ class Orchestrator:
                                 f"{identical_rejection.candidate_sha[:8]} that the "
                                 f"owner rejected on run "
                                 f"{identical_rejection.run_id}. It was not offered "
-                                "for review or acceptance; reject again with a "
-                                "corrected note, or resume the job from scratch."
+                                "for review or acceptance; resume the job from "
+                                "scratch with a corrected note."
                             )
                         else:
                             no_change_summary = (
@@ -4634,8 +4634,8 @@ class Orchestrator:
                                 f"{identical_rejection.candidate_sha[:8]} that the "
                                 f"owner rejected on run "
                                 f"{identical_rejection.run_id}. It was not offered "
-                                "for review or acceptance; reject again with a "
-                                "corrected note, or resume the job from scratch."
+                                "for review or acceptance; resume the job from "
+                                "scratch with a corrected note."
                             )
                         if rejection_note:
                             no_change_summary += f" Rejection note: {rejection_note}"

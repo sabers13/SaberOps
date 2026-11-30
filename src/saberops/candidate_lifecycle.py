@@ -382,8 +382,8 @@ def identical_rejection_message(
             f"{identity.run_id}"
         )
     message = (
-        f"Cannot accept run '{run_id}': {detail}. Reject again with a corrected "
-        "note, or resume the job from scratch."
+        f"Cannot accept run '{run_id}': {detail}. Resume the job from scratch with "
+        "a corrected note."
     )
     if note:
         message += f" Rejection note: {note}"

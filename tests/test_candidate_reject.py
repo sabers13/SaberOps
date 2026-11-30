@@ -1065,6 +1065,45 @@ def test_reject_then_no_change_continuation_is_never_acceptable(
     assert head_after == head_before == rig.base_sha
     assert db.get_events_by_type(successor, "run_accepted") == []
 
+    # H78: the no-change failure is not a dead end.  The summary names only
+    # the path that works, and the other two refuse naming it too.
+    assert "reject again" not in summary.lower(), summary
+    assert "from scratch" in summary, summary
+    registry = _registry(rig)
+    with pytest.raises(ToolError, match="from scratch"):
+        registry.call(
+            "resume_job",
+            {"job_id": job.job_id, "from": "last_candidate", "note": "corrected"},
+        )
+    with pytest.raises(ToolError, match="REJECT_JOB_NOT_SETTLED"):
+        registry.call("reject_candidate", {"job_id": job.job_id, "note": "corrected"})
+
+    # Resuming from scratch with a corrected note starts a genuinely new run
+    # that carries the note and yields an acceptable, different candidate.
+    corrected_note = "H78 correction: add a docstring instead."
+    rig.set_worker_mode("commit", prompt_log=prompt_log, content="H78 corrected\n")
+    resumed = registry.call(
+        "resume_job",
+        {"job_id": job.job_id, "from": "scratch", "note": corrected_note},
+    )
+    fresh = str(resumed["run_id"])
+    assert fresh not in {successor, source.id}, resumed
+    assert resumed["already_resumed"] is False
+    fresh_run = rig.wait_for_run(fresh, timeout=90.0)
+    assert fresh_run.status.value == "COMPLETED", fresh_run.result_summary
+    run_scheduler_loop(
+        db, once=True, readiness_service=ReadinessService.for_owner_state(owner_state_dir())
+    )
+    recovered = get_job(db, job.job_id)
+    assert recovered is not None and recovered.state is JobState.SUCCEEDED
+    assert recovered.current_run_id == fresh
+    assert corrected_note in _prompts(prompt_log)[-1]
+    assert all(note.delivered for note in steering_notes(db, job.job_id))
+    offered = project_candidate_state(db, fresh)
+    assert offered.state is CandidateState.REVIEWED
+    assert offered.candidate_sha not in {None, rejected_sha}
+    assert AcceptEngine(db=db).accept_run(fresh).accepted is True
+
 
 @pytest.mark.packaged_routing_default
 def test_refresh_never_republishes_a_rejected_change(rig: RigEnvironment) -> None:

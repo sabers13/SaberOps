@@ -773,8 +773,13 @@ class OrchestratorService:
             target = assert_run_repository(run)
             if run.config_json:
                 persisted = json.loads(run.config_json)
+                # A fresh attempt never inherits a continuation reference: the
+                # supervisor would hand back the source's existing continuation
+                # (often this very run) instead of starting anything new.
                 config = replace(
-                    reconstruct_run_config(persisted), target_repo=str(target)
+                    reconstruct_run_config(persisted),
+                    target_repo=str(target),
+                    continuation=None,
                 )
             else:
                 config = resolve_run_config(
@@ -937,6 +942,7 @@ class OrchestratorService:
                 provider_override=candidate.provider,
                 model_override=candidate.model,
                 worker_binding_registry=None,
+                continuation=None,  # a fresh attempt, as retry_run
             )
             started = self._durable_supervisor().start_supervised_run(
                 config=config, job_id=_job_id_for_run(self.db, run)
@@ -1138,6 +1144,12 @@ class OrchestratorService:
         else:
             started = self.retry_run(source_run_id)
         successor = str(started["run_id"])
+        if successor == source_run_id:
+            raise RunOperationError(
+                "RESUME_NOT_STARTED",
+                f"no new run was started for job {job_id}: the resume returned the "
+                f"failed run {source_run_id} itself.",
+            )
         try:
             updated, linked = resume_transition(
                 self.db,
