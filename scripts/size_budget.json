@@ -1,5 +1,5 @@
 {
-  "logic_lines": 187857,
-  "suppression_comments": 383,
-  "reason": "R3 batch records and deterministic stacker: merge_queue records, stacker, explicit orch batch verb, and their tests"
+  "logic_lines": 190484,
+  "suppression_comments": 387,
+  "reason": "R2 grouped review session engine: session tree reuse, per-lane parser and prompt, binding event, limits and owner setting, orch batch review/configure, and their tests"
 }

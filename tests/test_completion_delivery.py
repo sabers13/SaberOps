@@ -1464,3 +1464,319 @@ def test_batch_cli_creates_and_stacks_an_explicit_batch(
     assert {member["status"] for member in stacked["members"]} == {
         "STACKED"
     }
+
+
+# ---------------------------------------------------------------------------
+# --- grouped review sessions over the explicit batch verb (R2, ADR-0126) ---
+# ---------------------------------------------------------------------------
+
+
+def test_batch_cli_configures_the_grouped_review_setting(
+    isolated: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Closest: ``test_batch_cli_creates_and_stacks_an_explicit_batch``.
+
+    That test drives the batch verb's create/stack pair and has no review-side
+    owner setting to configure.  Grouped review is off by default, so the
+    setting itself is the safety surface: unset must report 1, and an explicit
+    value must be persisted and read back through the same owner verb.
+    """
+    from saberops.review_session import (
+        DEFAULT_REVIEW_SESSION_MAX_LANES,
+        load_review_session_max_lanes,
+        review_session_settings_path,
+    )
+
+    assert (
+        load_review_session_max_lanes(review_session_settings_path())
+        == DEFAULT_REVIEW_SESSION_MAX_LANES
+    )
+
+    show_code = cli_main(["batch", "configure", "--json"])
+    shown = json.loads(capsys.readouterr().out)
+    assert show_code == 0
+    assert shown["value"] == DEFAULT_REVIEW_SESSION_MAX_LANES
+
+    set_code = cli_main(["batch", "configure", "--max-lanes", "3", "--json"])
+    persisted = json.loads(capsys.readouterr().out)
+    assert set_code == 0
+    assert persisted["value"] == 3
+    assert load_review_session_max_lanes(review_session_settings_path()) == 3
+
+    bad_code = cli_main(["batch", "configure", "--max-lanes", "9", "--json"])
+    refused = json.loads(capsys.readouterr().out)
+    assert bad_code == 1
+    assert refused["ok"] is False
+
+
+def test_batch_cli_reviews_a_stacked_batch_as_one_session(
+    isolated: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Closest: ``test_batch_cli_creates_and_stacks_an_explicit_batch``.
+
+    That test ends at a stacked batch; this one exercises the review verb that
+    follows it.  The reviewer call is replaced by a scripted engine outcome, so
+    the test asserts the CLI wiring (one session over the stacked members, no
+    per-lane solo reviews at ``--max-lanes 3``) without a vendor CLI.
+    """
+    from datetime import UTC, datetime
+
+    from saberops.db import Database
+    from saberops.merge_queue import (
+        BatchMemberRequest,
+        create_batch,
+        stack_batch,
+    )
+    from saberops.models import (
+        Attempt,
+        AttemptStatus,
+        ReviewResult,
+        ReviewVerdict,
+    )
+    from saberops.review_session import (
+        MemberVerdict,
+        ReviewSessionEngine,
+        SessionOutcome,
+        SessionParse,
+    )
+
+    repo, base = create_toy_repo(tmp_path)
+    db = Database(tmp_path / "owner.db")
+    requests: list[BatchMemberRequest] = []
+    for index, path in enumerate(("a.txt", "b.txt", "c.txt")):
+        run_id = f"run_session_lane_{index}"
+        sha = _batch_lane(repo, base, f"lane-{index}", path, f"lane {index}\n")
+        db.create_run(
+            Run(
+                id=run_id,
+                task=f"lane {index}",
+                target_repo=str(repo),
+                base_commit=base,
+                tier=Tier.T1,
+                training_allowed=True,
+                gate_command="true",
+                status=RunStatus.COMPLETED,
+                created_at=datetime(2026, 11, 30, 12, 0, tzinfo=UTC).isoformat(),
+            )
+        )
+        db.create_attempt(
+            Attempt(
+                id=f"attempt_session_{index}",
+                run_id=run_id,
+                attempt_number=1,
+                provider="fake",
+                model=f"worker-{index}",
+                worktree_path=str(tmp_path / f"worktree-{index}"),
+                branch_name=f"lane-{index}",
+                status=AttemptStatus.SUCCESS,
+                commit_sha=sha,
+            )
+        )
+        requests.append(
+            BatchMemberRequest(
+                lane_id=f"L{index}", run_id=run_id, candidate_sha=sha
+            )
+        )
+    batch = create_batch(
+        db,
+        project_id="toy-project",
+        target_repo=repo,
+        target_branch="main",
+        base_sha=base,
+        members=requests,
+        now=datetime(2026, 11, 30, 12, 0, tzinfo=UTC),
+    )
+    stacked = stack_batch(db, batch.batch_id)
+    assert stacked.combined_sha is not None
+    calls: list[str] = []
+
+    def fake_run_session(
+        self: ReviewSessionEngine, **kwargs: Any
+    ) -> SessionOutcome:
+        lanes = kwargs["lanes"]
+        assert len(lanes) == 3
+        calls.append("session")
+        reviews = tuple(
+            (
+                lane.member.lane_id,
+                ReviewResult(
+                    id=f"rev_{lane.member.lane_id}",
+                    run_id=lane.member.run_id,
+                    provider="fake",
+                    model="session-reviewer",
+                    verdict=ReviewVerdict.PASS,
+                    summary="session pass",
+                    details="session pass",
+                    created_at="2026-11-30T12:00:00+00:00",
+                ),
+            )
+            for lane in lanes
+        )
+        parse = SessionParse(
+            verdicts=tuple(
+                MemberVerdict(
+                    lane_id=lane.member.lane_id,
+                    run_id=lane.member.run_id,
+                    candidate_sha=lane.member.candidate_sha,
+                    verdict=ReviewVerdict.PASS,
+                    summary="session pass",
+                    details="session pass",
+                )
+                for lane in lanes
+            ),
+            findings=(),
+            cross_lane_ok=True,
+            format_reask_eligible=False,
+        )
+        return SessionOutcome(
+            session_id="sess_test",
+            base_sha=str(kwargs["base_sha"]),
+            tree_sha=stacked.combined_sha or "",
+            tree_created_at="2026-11-30T12:00:00+00:00",
+            plan=_plan_for(lanes),
+            parse=parse,
+            reviews=reviews,
+            provider="fake",
+            model="session-reviewer",
+        )
+
+    def _plan_for(lanes: Any) -> Any:
+        from saberops.review_session import SessionPlan
+
+        return SessionPlan(
+            grouped=tuple(lane.member for lane in lanes), solo=()
+        )
+
+    monkeypatch.setattr(ReviewSessionEngine, "run_session", fake_run_session)
+    code = cli_main(
+        [
+            "batch",
+            "review",
+            batch.batch_id,
+            "--max-lanes",
+            "3",
+            "--db",
+            str(db.db_path),
+            "--json",
+        ]
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 0
+    assert payload["ok"] is True
+    assert calls == ["session"]
+    assert payload["session"]["session_id"] == "sess_test"
+    assert [result["via"] for result in payload["results"]] == ["session"] * 3
+    assert {result["verdict"] for result in payload["results"]} == {"PASS"}
+
+
+def test_batch_cli_default_reviews_each_lane_on_its_own_run(
+    isolated: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Closest: ``test_batch_cli_reviews_a_stacked_batch_as_one_session``.
+
+    The session test passes ``--max-lanes 3``.  The owner setting defaults to
+    1, and that default must keep today's behaviour exactly: no session engine
+    call at all, one ordinary per-run review per stacked lane.
+    """
+    from datetime import UTC, datetime
+
+    from saberops.db import Database
+    from saberops.merge_queue import BatchMemberRequest, create_batch, stack_batch
+    from saberops.models import (
+        Attempt,
+        AttemptStatus,
+        ReviewResult,
+        ReviewVerdict,
+    )
+    from saberops.review_session import ReviewSessionEngine
+    from saberops.service import OrchestratorService
+
+    repo, base = create_toy_repo(tmp_path)
+    db = Database(tmp_path / "owner.db")
+    requests: list[BatchMemberRequest] = []
+    for index, path in enumerate(("a.txt", "b.txt", "c.txt")):
+        run_id = f"run_default_lane_{index}"
+        sha = _batch_lane(repo, base, f"default-lane-{index}", path, f"lane {index}\n")
+        db.create_run(
+            Run(
+                id=run_id,
+                task=f"lane {index}",
+                target_repo=str(repo),
+                base_commit=base,
+                tier=Tier.T1,
+                training_allowed=True,
+                gate_command="true",
+                status=RunStatus.COMPLETED,
+                created_at=datetime(2026, 11, 30, 12, 0, tzinfo=UTC).isoformat(),
+            )
+        )
+        db.create_attempt(
+            Attempt(
+                id=f"attempt_default_{index}",
+                run_id=run_id,
+                attempt_number=1,
+                provider="fake",
+                model=f"worker-{index}",
+                worktree_path=str(tmp_path / f"worktree-{index}"),
+                branch_name=f"default-lane-{index}",
+                status=AttemptStatus.SUCCESS,
+                commit_sha=sha,
+            )
+        )
+        requests.append(
+            BatchMemberRequest(lane_id=f"L{index}", run_id=run_id, candidate_sha=sha)
+        )
+    batch = create_batch(
+        db,
+        project_id="toy-project",
+        target_repo=repo,
+        target_branch="main",
+        base_sha=base,
+        members=requests,
+        now=datetime(2026, 11, 30, 12, 0, tzinfo=UTC),
+    )
+    assert stack_batch(db, batch.batch_id).combined_sha is not None
+    calls: list[str] = []
+
+    def no_session(self: ReviewSessionEngine, **kwargs: Any) -> Any:
+        raise AssertionError("grouped review must stay off at the default setting")
+
+    def fake_review_run(
+        self: OrchestratorService, run_id: str, **kwargs: Any
+    ) -> ReviewResult:
+        calls.append(run_id)
+        return ReviewResult(
+            id=f"rev_{run_id}",
+            run_id=run_id,
+            provider="fake",
+            model="solo-reviewer",
+            verdict=ReviewVerdict.PASS,
+            summary="solo pass",
+            details="solo pass",
+            created_at="2026-11-30T12:00:00+00:00",
+        )
+
+    monkeypatch.setattr(ReviewSessionEngine, "run_session", no_session)
+    monkeypatch.setattr(OrchestratorService, "review_run", fake_review_run)
+    code = cli_main(
+        [
+            "batch",
+            "review",
+            batch.batch_id,
+            "--db",
+            str(db.db_path),
+            "--json",
+        ]
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 0
+    assert calls == [f"run_default_lane_{index}" for index in range(3)]
+    assert payload["session"] is None
+    assert [result["via"] for result in payload["results"]] == ["solo"] * 3
+    assert {result["reason"] for result in payload["results"]} == {"grouped_review_off"}

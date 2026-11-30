@@ -86,6 +86,7 @@ __all__ = [
     "BatchMemberRequest",
     "BatchRecord",
     "BatchStatus",
+    "CandidateStack",
     "MemberStatus",
     "MergeQueueError",
     "StackResult",
@@ -96,6 +97,7 @@ __all__ = [
     "get_batch",
     "lane_for_run",
     "stack_batch",
+    "stack_candidates",
 ]
 
 _log = logging.getLogger(__name__)
@@ -272,6 +274,26 @@ class BatchConflict:
 
     run_id: str
     paths: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class CandidateStack:
+    """One review-only stack of candidates, with no batch record behind it.
+
+    A grouped review session needs the tree its members *would* form before
+    there is a batch to name it (design report §2.2).  This is exactly that
+    tree: the same deterministic merges the batch stacker performs, recorded
+    nowhere, so a session can run without creating a queue object.  Gate
+    protection is the batch stacker's job; this is evidence for a review, never
+    a landing.
+    """
+
+    stack_id: str
+    base_sha: str
+    combined_sha: str | None
+    stacked: tuple[BatchMemberRequest, ...]
+    conflicts: tuple[BatchConflict, ...]
+    dropped: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -761,30 +783,30 @@ def _stack_message(
 def _commit_tree(
     repo: Path,
     tree: str,
-    tip: str,
-    batch: BatchRecord,
-    member: BatchMemberRecord,
-    stacked_so_far: Sequence[BatchMemberRecord],
+    *,
+    first_parent: str,
+    second_parent: str,
+    message: str,
+    created_at: str,
 ) -> str:
     """Write one deterministic merge commit and return its SHA."""
     env = {
         "GIT_AUTHOR_NAME": _STACK_AUTHOR_NAME,
         "GIT_AUTHOR_EMAIL": _STACK_AUTHOR_EMAIL,
-        "GIT_AUTHOR_DATE": batch.created_at,
+        "GIT_AUTHOR_DATE": created_at,
         "GIT_COMMITTER_NAME": _STACK_AUTHOR_NAME,
         "GIT_COMMITTER_EMAIL": _STACK_AUTHOR_EMAIL,
-        "GIT_COMMITTER_DATE": batch.created_at,
+        "GIT_COMMITTER_DATE": created_at,
     }
-    message = _stack_message(batch, member, stacked_so_far)
     result = run_process(
         [
             "git",
             "commit-tree",
             tree,
             "-p",
-            tip,
+            first_parent,
             "-p",
-            member.candidate_sha,
+            second_parent,
             "-F",
             "-",
         ],
@@ -795,7 +817,7 @@ def _commit_tree(
     sha = result.stdout.strip()
     if not result.passed or not sha:
         raise MergeQueueError(
-            f"git commit-tree failed for {member.run_id}: "
+            "git commit-tree failed: "
             f"{result.stderr.strip() or f'exit {result.exit_code}'}"
         )
     return sha
@@ -868,6 +890,90 @@ def _abandon(
         payload=body,
     )
     return updated
+
+
+def _candidate_stack_message(
+    stack_id: str,
+    member: BatchMemberRequest,
+    stacked_so_far: Sequence[BatchMemberRequest],
+) -> str:
+    """The deterministic message for one merge commit of a review stack."""
+    members = ",".join(item.candidate_sha for item in stacked_so_far)
+    return (
+        f"Review session {stack_id} stacks {member.lane_id} ({member.run_id})\n"
+        "\n"
+        f"SaberOps-Review-Session: {stack_id}\n"
+        f"SaberOps-Members: {members}\n"
+    )
+
+
+def stack_candidates(
+    repo: Path | str,
+    *,
+    base_sha: str,
+    members: Sequence[BatchMemberRequest],
+    stack_id: str,
+    created_at: datetime | None = None,
+) -> CandidateStack:
+    """Stack candidates into one throwaway tree for a grouped review session.
+
+    Same deterministic mechanics as :func:`stack_batch` -- ``git merge-tree``
+    in the object store, fixed commit identity, the caller's ``created_at`` --
+    but without a batch record, without moving a branch and without gate
+    protection.  A missing candidate or one that does not descend from the base
+    is dropped and named; a conflict is dropped with the paths git refused.
+
+    The result is evidence a reviewer reads.  It is never landed; the batch
+    stacker owns protection and the private ``merge/<batch_id>`` branch.
+    """
+    repo_path = Path(repo).expanduser().resolve()
+    if not GitManager.is_git_repo(repo_path):
+        raise MergeQueueError(f"not a Git repository: {repo_path}")
+    if not GitManager.commit_exists(repo_path, base_sha):
+        raise MergeQueueError(f"stack base {base_sha} is not a commit in {repo_path}")
+    timestamp = _iso(created_at)
+    tip = base_sha
+    stacked: list[BatchMemberRequest] = []
+    conflicts: list[BatchConflict] = []
+    dropped: list[tuple[str, str]] = []
+    for member in members:
+        try:
+            validate_candidate_sha(member.candidate_sha)
+        except ValueError as exc:
+            dropped.append((member.run_id, f"invalid candidate sha: {exc}"))
+            continue
+        if not GitManager.commit_exists(repo_path, member.candidate_sha):
+            dropped.append((member.run_id, "candidate commit is missing"))
+            continue
+        if not GitManager.is_ancestor(repo_path, base_sha, member.candidate_sha):
+            dropped.append(
+                (member.run_id, "candidate does not descend from the stack base")
+            )
+            continue
+        if GitManager.is_ancestor(repo_path, member.candidate_sha, tip):
+            stacked.append(member)
+            continue
+        tree, paths = _merge_tree(repo_path, tip, member.candidate_sha)
+        if tree is None:
+            conflicts.append(BatchConflict(run_id=member.run_id, paths=paths))
+            continue
+        stacked.append(member)
+        tip = _commit_tree(
+            repo_path,
+            tree,
+            first_parent=tip,
+            second_parent=member.candidate_sha,
+            message=_candidate_stack_message(stack_id, member, stacked),
+            created_at=timestamp,
+        )
+    return CandidateStack(
+        stack_id=stack_id,
+        base_sha=base_sha,
+        combined_sha=tip if stacked else None,
+        stacked=tuple(stacked),
+        conflicts=tuple(conflicts),
+        dropped=tuple(dropped),
+    )
 
 
 def stack_batch(db: Any, batch_id: str) -> StackResult:
@@ -1037,7 +1143,14 @@ def stack_batch(db: Any, batch_id: str) -> StackResult:
             )
             continue
         stacked.append(member)
-        tip = _commit_tree(repo, tree, tip, batch, member, stacked)
+        tip = _commit_tree(
+            repo,
+            tree,
+            first_parent=tip,
+            second_parent=member.candidate_sha,
+            message=_stack_message(batch, member, stacked),
+            created_at=batch.created_at,
+        )
         _set_member(
             db,
             batch_id=batch_id,

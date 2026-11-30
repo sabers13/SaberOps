@@ -18,9 +18,9 @@ Three provenances can bind a review to a candidate:
     A ``review_carried`` event naming this exact candidate after a refresh
     rebuilt the identical change (ADR-0116).  A rejected change never carries.
 ``session``
-    Reserved for a grouped review session's per-lane verdict (a later lane).
-    No producer exists yet; the seam exists so that lane adds one branch here
-    instead of a third copy of the predicate.
+    A ``review_session_verdict`` event naming this exact candidate, written by
+    a grouped review session (ADR-0126).  The session tree is what the reviewer
+    read; the verdict is still bound to the member's own candidate commit.
 
 The module is read-only.  It writes no event, review or dispatch row, and it
 never treats an unbound older review as approval: an older review is returned
@@ -52,7 +52,8 @@ class BoundReview:
       the candidate SHA.
     * ``carried``: ``(source_review_id, source_run_id)`` from the
       ``review_carried`` event.
-    * ``session``: the review-session id (reserved; no producer yet).
+    * ``session``: ``(session_id, dispatch_evidence_id)`` from the
+      ``review_session_verdict`` event (ADR-0126).
     """
 
     review: ReviewResult
@@ -130,6 +131,25 @@ def candidate_review_binding(
                     review=carried.review,
                     provenance="carried",
                     source_ids=(carried.source_review_id, carried.source_run_id),
+                )
+            )
+    if not bound:
+        # ADR-0126: one grouped review session returns one verdict per lane,
+        # bound to that lane's own candidate commit by a durable event.  It is
+        # consulted only when no dispatched or carried review binds the
+        # candidate, so it can never outrank stronger provenance.
+        from saberops.review_session import session_review_for
+
+        session_verdict = session_review_for(db, run_id, candidate_sha)
+        if session_verdict is not None:
+            bound.append(
+                BoundReview(
+                    review=session_verdict.review,
+                    provenance="session",
+                    source_ids=(
+                        session_verdict.session_id,
+                        session_verdict.dispatch_evidence_id,
+                    ),
                 )
             )
     completed_ids = {item.review.id for item in bound}

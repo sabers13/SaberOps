@@ -1288,6 +1288,67 @@ def build_parser() -> argparse.ArgumentParser:
     batch_stack.add_argument("batch_id", type=str, help="Batch identifier.")
     batch_stack.add_argument("--db", type=str, default=None, help="Path to SQLite database.")
     batch_stack.add_argument("--json", action="store_true", help="JSON output")
+    batch_review = batch_sub.add_parser(
+        "review",
+        help=(
+            "Run one grouped review session over the batch's stacked tree, or over "
+            "an ad-hoc set of lane candidates (owner only)."
+        ),
+    )
+    batch_review.add_argument(
+        "batch_id",
+        nargs="?",
+        type=str,
+        default=None,
+        help="Stacked batch identifier (omit when passing --member).",
+    )
+    batch_review.add_argument(
+        "--member",
+        action="append",
+        default=None,
+        metavar="RUN_ID[:LANE_ID]",
+        help=(
+            "One completed lane run for an ad-hoc session; repeat for every lane. "
+            "Requires --repo and --base."
+        ),
+    )
+    batch_review.add_argument(
+        "--repo", type=str, default=".", help="Target Git repository (default: .)."
+    )
+    batch_review.add_argument(
+        "--base",
+        type=str,
+        default=None,
+        help="Shared base SHA for an ad-hoc session (required with --member).",
+    )
+    batch_review.add_argument(
+        "--max-lanes",
+        type=int,
+        default=None,
+        help=(
+            "Override the owner setting for this run (1 keeps today's per-run "
+            "review; a session needs at least 2 lanes)."
+        ),
+    )
+    batch_review.add_argument(
+        "--timeout",
+        type=float,
+        default=1200.0,
+        help="Reviewer call timeout in seconds (default: 1200).",
+    )
+    batch_review.add_argument("--db", type=str, default=None, help="Path to SQLite database.")
+    batch_review.add_argument("--json", action="store_true", help="JSON output")
+    batch_configure = batch_sub.add_parser(
+        "configure",
+        help="Show or set the owner setting review_session_max_lanes (default 1).",
+    )
+    batch_configure.add_argument(
+        "--max-lanes",
+        type=int,
+        default=None,
+        help="Persist the maximum lanes one grouped review session may cover (1..4).",
+    )
+    batch_configure.add_argument("--json", action="store_true", help="JSON output")
     handoff_parser = subparsers.add_parser(
         "handoff", help="Deprecated alias of `orch status <run-id>`; shows the latest handoff."
     )
@@ -4514,6 +4575,282 @@ def handle_batch_stack(args: argparse.Namespace) -> int:
     if result.owner_question:
         print(result.owner_question, file=sys.stderr)
     return 0 if result.ok else 1
+
+
+def handle_batch_configure(args: argparse.Namespace) -> int:
+    """Handle ``orch batch configure``: the grouped-review owner setting."""
+    from saberops.review_session import (
+        DEFAULT_REVIEW_SESSION_MAX_LANES,
+        MAX_SESSION_LANES,
+        ReviewSessionError,
+        load_review_session_max_lanes,
+        review_session_settings_path,
+        set_review_session_max_lanes,
+    )
+
+    path = review_session_settings_path()
+    try:
+        if args.max_lanes is not None:
+            path = set_review_session_max_lanes(int(args.max_lanes))
+        value = load_review_session_max_lanes(path)
+    except ReviewSessionError as exc:
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "errors": [str(exc)]}, indent=2, sort_keys=True))
+        else:
+            print(f"[!] {exc}", file=sys.stderr)
+        return 1
+    payload = {
+        "ok": True,
+        "setting": "review_session_max_lanes",
+        "value": value,
+        "default": DEFAULT_REVIEW_SESSION_MAX_LANES,
+        "max": MAX_SESSION_LANES,
+        "path": str(path),
+    }
+    if getattr(args, "json", False):
+        print(json.dumps(payload, indent=2, sort_keys=True))
+        return 0
+    print(f"review_session_max_lanes = {value} (default {DEFAULT_REVIEW_SESSION_MAX_LANES}, max {MAX_SESSION_LANES})")
+    print(f"setting: {path}")
+    if value <= 1:
+        print("grouped review is off; every candidate is reviewed on its own run")
+    return 0
+
+
+def _session_verdict_payload(
+    lane_id: str, run_id: str, review: Any, *, via: str, reason: str | None = None
+) -> dict[str, Any]:
+    return {
+        "lane_id": lane_id,
+        "run_id": run_id,
+        "review_id": review.id,
+        "verdict": review.verdict.value,
+        "summary": review.summary,
+        "via": via,
+        "reason": reason,
+    }
+
+
+def handle_batch_review(args: argparse.Namespace) -> int:
+    """Handle ``orch batch review``: one grouped session plus any solo lanes.
+
+    Grouped review is off unless the owner setting (or ``--max-lanes``) asks
+    for at least two lanes.  A lane over the size limits, on a different
+    admission policy, or beyond the session cap is reviewed alone through the
+    ordinary per-run engine, exactly as today.
+    """
+    from saberops.merge_queue import (
+        BatchStatus,
+        MemberStatus,
+        MergeQueueError,
+        batch_members,
+        get_batch,
+    )
+    from saberops.plan_runner import run_store
+    from saberops.review_session import (
+        ReviewSessionEngine,
+        ReviewSessionError,
+        SessionMember,
+        plan_session,
+        review_session_max_lanes,
+        session_lane,
+    )
+    from saberops.service import OrchestratorService
+
+    db = Database(args.db)
+    specs: list[str] = list(args.member or [])
+    batch = None
+    members: list[SessionMember]
+    repo = Path(args.repo).expanduser().resolve()
+    base = args.base
+    try:
+        if args.batch_id:
+            if specs:
+                raise MergeQueueError(
+                    "pass either a batch id or --member lanes, not both"
+                )
+            batch = get_batch(db, str(args.batch_id))
+            if batch is None:
+                raise MergeQueueError(f"unknown batch {args.batch_id!r}")
+            if batch.status != BatchStatus.STACKED or not batch.combined_sha:
+                raise MergeQueueError(
+                    f"batch {batch.batch_id} is {batch.status.value.lower()}; "
+                    f"run `orch batch stack {batch.batch_id}` first"
+                )
+            repo = Path(batch.target_repo).expanduser().resolve()
+            base = batch.base_sha
+            stacked = [
+                member
+                for member in batch_members(db, batch.batch_id)
+                if member.status is MemberStatus.STACKED
+            ]
+            if not stacked:
+                raise MergeQueueError(
+                    f"batch {batch.batch_id} has no stacked members to review"
+                )
+            specs = []
+            members = [
+                SessionMember(
+                    lane_id=member.lane_id,
+                    run_id=member.run_id,
+                    candidate_sha=member.candidate_sha,
+                    job_id=member.job_id,
+                )
+                for member in stacked
+            ]
+        else:
+            if not specs:
+                raise MergeQueueError(
+                    "pass a stacked batch id or at least one --member RUN_ID[:LANE_ID]"
+                )
+            if not base:
+                raise MergeQueueError(
+                    "an ad-hoc session needs the shared --base commit"
+                )
+            requested = [_batch_member_from_run(db, spec) for spec in specs]
+            members = [
+                SessionMember(
+                    lane_id=member.lane_id,
+                    run_id=member.run_id,
+                    candidate_sha=member.candidate_sha,
+                    job_id=member.job_id,
+                )
+                for member in requested
+            ]
+        lanes = [
+            session_lane(
+                run_store(db, member.run_id),
+                lane_id=member.lane_id,
+                run_id=member.run_id,
+                candidate_sha=member.candidate_sha,
+                repo=repo,
+                job_id=member.job_id,
+            )
+            for member in members
+        ]
+        max_lanes = (
+            int(args.max_lanes)
+            if args.max_lanes is not None
+            else review_session_max_lanes()
+        )
+        plan = plan_session([lane.member for lane in lanes], max_lanes)
+        grouped_members = set(plan.grouped)
+        grouped = [lane for lane in lanes if lane.member in grouped_members]
+        solo = list(plan.solo)
+    except (MergeQueueError, ReviewSessionError, ValueError) as exc:
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "errors": [str(exc)]}, indent=2, sort_keys=True))
+        else:
+            print(f"[!] {exc}", file=sys.stderr)
+        return 1
+
+    results: list[dict[str, Any]] = []
+    errors: list[str] = []
+    session_payload: dict[str, Any] | None = None
+    if grouped:
+        service = OrchestratorService(db=db)
+        engine = ReviewSessionEngine(
+            registry=service.registry,
+            readiness_service=service.readiness_service,
+            db_for_run=lambda run_id: run_store(db, run_id),
+        )
+        try:
+            outcome = engine.run_session(
+                repo=repo,
+                base_sha=str(base),
+                lanes=grouped,
+                tree_sha=batch.combined_sha if batch is not None else None,
+                session_id=None,
+                timeout=float(args.timeout),
+            )
+            if outcome.ok and outcome.parse is not None:
+                by_lane = dict(outcome.reviews)
+                for lane in grouped:
+                    review = by_lane.get(lane.member.lane_id)
+                    if review is not None:
+                        results.append(
+                            _session_verdict_payload(
+                                lane.member.lane_id,
+                                lane.member.run_id,
+                                review,
+                                via="session",
+                            )
+                        )
+            else:
+                errors.append(outcome.error or "grouped review session failed")
+                for lane_id, review in outcome.reviews:
+                    results.append(
+                        _session_verdict_payload(
+                            lane_id,
+                            "",
+                            review,
+                            via="session",
+                            reason=outcome.error,
+                        )
+                    )
+            session_payload = {
+                "session_id": outcome.session_id,
+                "tree_sha": outcome.tree_sha,
+                "ok": outcome.ok,
+                "format_reask_used": outcome.format_reask_used,
+                "cross_lane_ok": (
+                    outcome.parse.cross_lane_ok if outcome.parse is not None else None
+                ),
+                "error": outcome.error,
+            }
+        except Exception as exc:  # noqa: BLE001 - a refusal is a reported result
+            errors.append(str(exc))
+    for solo_lane in solo:
+        member = solo_lane.member
+        try:
+            service = OrchestratorService(db=run_store(db, member.run_id))
+            review = service.review_run(
+                run_id=member.run_id, timeout=float(args.timeout)
+            )
+            results.append(
+                _session_verdict_payload(
+                    member.lane_id,
+                    member.run_id,
+                    review,
+                    via="solo",
+                    reason=solo_lane.reason,
+                )
+            )
+        except Exception as exc:  # noqa: BLE001 - one lane never hides the rest
+            errors.append(f"{member.lane_id}: {exc}")
+
+    ok = not errors and all(
+        result["verdict"] in ("PASS", "PASS_WITH_BACKLOG") for result in results
+    )
+    if getattr(args, "json", False):
+        print(
+            json.dumps(
+                {
+                    "ok": ok,
+                    "session": session_payload,
+                    "results": results,
+                    "errors": errors,
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 0 if ok else 1
+    if session_payload is not None:
+        state = "ok" if session_payload["ok"] else "failed"
+        print(
+            f"session {session_payload['session_id']} ({state}) on "
+            f"{str(session_payload['tree_sha'])[:12]}"
+        )
+    for result in results:
+        via = result["via"]
+        print(
+            f"  {result['lane_id']:<12} {result['verdict']:<18} {via:<7} "
+            f"{result['run_id']}"
+        )
+    for error in errors:
+        print(f"[!] {error}", file=sys.stderr)
+    return 0 if ok else 1
 
 
 def _latest_handoff(db: Database, run_id: str, capsule: bool = True) -> tuple[str, Handoff | None]:
@@ -9472,6 +9809,10 @@ def _dispatch(args: argparse.Namespace) -> int:
             return handle_batch_create(args)
         elif args.batch_command == "stack":
             return handle_batch_stack(args)
+        elif args.batch_command == "review":
+            return handle_batch_review(args)
+        elif args.batch_command == "configure":
+            return handle_batch_configure(args)
     elif args.command == "handoff":
         return handle_handoff(args)
     elif args.command == "wait":

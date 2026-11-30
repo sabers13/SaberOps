@@ -27,6 +27,7 @@ from saberops.db import Database
 from saberops.models import (
     Attempt,
     AttemptStatus,
+    DispatchStage,
     Run,
     RunStatus,
     Tier,
@@ -34,6 +35,7 @@ from saberops.models import (
     WorkerRequest,
     WorkerResult,
 )
+from saberops.review_binding import bound_review
 from saberops.workers.base import WorkerAdapter
 from saberops.workers.registry import AdapterRegistry
 
@@ -318,3 +320,422 @@ def test_structured_findings_accept_absent_optional_fields() -> None:
     assert finding.code_location is None
     assert finding.evidence == "cosmetic only; non-blocking backlog note"
     assert finding.blocking is False
+
+
+# ---------------------------------------------------------------------------
+# --- grouped review sessions (R2, ADR-0126) ---
+# ---------------------------------------------------------------------------
+
+
+class _SessionAdapter(WorkerAdapter):
+    """Hermetic session reviewer: returns scripted outputs, one call each."""
+
+    def __init__(self, outputs: list[str], provider: str = _R3E1_PROVIDER) -> None:
+        self._outputs = list(outputs)
+        self._provider = provider
+        self.calls: list[str] = []
+
+    @property
+    def provider_name(self) -> str:
+        return self._provider
+
+    def is_available(self) -> bool:
+        return True
+
+    def run(self, request: WorkerRequest) -> WorkerResult:
+        self.calls.append(request.task)
+        output = self._outputs.pop(0) if len(self._outputs) > 1 else self._outputs[0]
+        return WorkerResult(
+            provider=self._provider,
+            model=request.model,
+            status=AttemptStatus.SUCCESS,
+            summary="Scripted session review",
+            stdout=output,
+            stderr="",
+            changed_paths=[],
+            has_changes=False,
+        )
+
+
+def _session_commits(tmp_path: Path, count: int) -> tuple[Path, str, list[str]]:
+    """One base plus ``count`` disjoint lane commits on their own branches."""
+    repo = _git_repo(tmp_path / "session-repo")
+    base = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+    ).stdout.strip()
+    shas: list[str] = []
+    for index in range(count):
+        subprocess.run(
+            ["git", "checkout", "-q", "-b", f"lane-{index}", base],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+        )
+        (repo / f"lane-{index}.txt").write_text(f"lane {index}\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+        subprocess.run(
+            ["git", "commit", "-q", "-m", f"lane {index}"],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+        )
+        shas.append(
+            subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=repo,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+        )
+        subprocess.run(
+            ["git", "checkout", "-q", "main"], cwd=repo, check=True, capture_output=True
+        )
+    return repo, base, shas
+
+
+def _seed_session_lanes(
+    db: Database,
+    repo: Path,
+    base: str,
+    shas: list[str],
+    frozen: Any,
+) -> list[Any]:
+    from saberops.models import Attempt, AttemptStatus
+    from saberops.review_session import session_lane
+
+    lanes = []
+    for index, sha in enumerate(shas):
+        run_id = f"session-run-{index}"
+        db.create_run(
+            Run(
+                id=run_id,
+                task=f"lane {index}\n\nAcceptance:\n- the lane file exists\n",
+                target_repo=str(repo),
+                base_commit=base,
+                tier=Tier.T1,
+                training_allowed=True,
+                gate_command="true",
+                status=RunStatus.COMPLETED,
+                created_at=_CREATED,
+                control_plane_snapshot_json=frozen.as_json(),
+                control_plane_snapshot_digest=frozen.digest,
+            )
+        )
+        db.create_attempt(
+            Attempt(
+                id=f"{run_id}-a1",
+                run_id=run_id,
+                attempt_number=1,
+                provider=_R3E1_PROVIDER,
+                model=f"worker-{index}",
+                worktree_path=str(repo),
+                branch_name=f"lane-{index}",
+                status=AttemptStatus.SUCCESS,
+                commit_sha=sha,
+                created_at=_CREATED,
+            )
+        )
+        lanes.append(
+            session_lane(
+                db,
+                lane_id=f"L{index}",
+                run_id=run_id,
+                candidate_sha=sha,
+                repo=repo,
+            )
+        )
+    return lanes
+
+
+def _session_answer(shas: list[str], *, skip: set[str] | None = None) -> str:
+    skip = skip or set()
+    lines: list[str] = []
+    for index in range(len(shas)):
+        lane = f"L{index}"
+        if lane in skip:
+            continue
+        lines.append(f"LANE {lane} VERDICT: PASS")
+        lines.append(f"LANE {lane} CLAUSE 1: PASS — lane-{index}.txt exists")
+    lines.append("")
+    lines.append("CROSS-LANE: NONE")
+    return "\n".join(lines) + "\n"
+
+
+def test_session_plan_is_off_by_default_and_oversized_lane_goes_solo(
+    isolated: Path, tmp_path: Path
+) -> None:
+    """Closest: ``test_ported_owner_reviewer_chain_respects_fallback_budget``.
+
+    That is the only existing dispatch-budget test in this module and it covers
+    one run's reviewer ladder, so it has no lanes to plan and no session limit
+    to apply.  Planning is the new deterministic seam: a lane over a limit, on a
+    different admission policy, or beyond the cap must be reviewed alone.
+    """
+    from saberops.review_session import (
+        DEFAULT_REVIEW_SESSION_MAX_LANES,
+        ReviewSessionError,
+        SessionMember,
+        load_review_session_max_lanes,
+        plan_session,
+        review_session_max_lanes,
+        set_review_session_max_lanes,
+    )
+
+    members = [
+        SessionMember(lane_id="L0", run_id="r0", candidate_sha="a" * 40, policy_key="p"),
+        SessionMember(
+            lane_id="L1",
+            run_id="r1",
+            candidate_sha="b" * 40,
+            diff_bytes=90_000,
+            policy_key="p",
+        ),
+        SessionMember(lane_id="L2", run_id="r2", candidate_sha="c" * 40, policy_key="p"),
+        SessionMember(
+            lane_id="L3",
+            run_id="r3",
+            candidate_sha="d" * 40,
+            changed_lines=2000,
+            policy_key="p",
+        ),
+        SessionMember(lane_id="L4", run_id="r4", candidate_sha="e" * 40, policy_key="q"),
+    ]
+
+    off = plan_session(members, 1)
+    assert off.grouped == ()
+    assert {lane.member.lane_id for lane in off.solo} == {"L0", "L1", "L2", "L3", "L4"}
+    assert {lane.reason for lane in off.solo} == {"grouped_review_off"}
+
+    planned = plan_session(members, 4)
+    assert [member.lane_id for member in planned.grouped] == ["L0", "L2"]
+    solo = {lane.member.lane_id: lane.reason for lane in planned.solo}
+    assert solo["L1"] == "session_too_large"
+    assert solo["L3"] == "session_too_large"
+    assert solo["L4"] == "session_mixed_policy"
+
+    setting = tmp_path / "review-session.json"
+    assert load_review_session_max_lanes(setting) == DEFAULT_REVIEW_SESSION_MAX_LANES
+    set_review_session_max_lanes(4, setting)
+    assert load_review_session_max_lanes(setting) == 4
+    assert review_session_max_lanes(2) == 2
+    setting.write_text('{"version": 1, "max_lanes": 9}', encoding="utf-8")
+    with pytest.raises(ReviewSessionError):
+        load_review_session_max_lanes(setting)
+
+
+def test_session_parser_binds_each_lane_and_blocks_only_the_offender() -> None:
+    """Closest: ``test_ported_owner_reviewer_chain_respects_fallback_budget``.
+
+    That test proves one run's reviewer can return a substantive BLOCK, but it
+    has one run and one verdict, so it cannot assert per-lane parsing, a
+    single-lane missing section, or a cross-lane finding.  The session answer is
+    a new grammar and is checked here without any model call.
+    """
+    from saberops.review_session import SessionMember, parse_session_output
+
+    members = [
+        SessionMember(lane_id=f"L{index}", run_id=f"r{index}", candidate_sha=str(index) * 40)
+        for index in range(4)
+    ]
+    clauses = {member.lane_id: ("the lane file exists",) for member in members}
+    answer = (
+        "LANE L0 VERDICT: PASS\n"
+        "LANE L0 CLAUSE 1: PASS — lane-0.txt exists\n"
+        "LANE L2 VERDICT: PASS\n"
+        "LANE L2 CLAUSE 1: PASS — lane-2.txt exists\n"
+        "LANE L3 VERDICT: PASS\n"
+        "LANE L3 CLAUSE 1: PASS — lane-3.txt exists\n"
+        "CROSS-LANE FINDING: high | lanes: L0,L3 | offender: L0 | "
+        "shared.py:helper — duplicated helper\n"
+    )
+    parsed = parse_session_output(answer, members=members, clauses=clauses)
+
+    assert [verdict.verdict.value for verdict in parsed.verdicts] == [
+        "BLOCK",
+        "BLOCK",
+        "PASS",
+        "PASS",
+    ]
+    # A lane with no section is blocked for that lane only, with one re-ask.
+    assert parsed.verdicts[1].format_retry_eligible is True
+    assert parsed.verdicts[2].format_retry_eligible is False
+    # A stated offender blocks only itself, even though L3 was named too.
+    assert parsed.verdicts[0].findings
+    assert parsed.verdicts[3].findings == ()
+    assert parsed.cross_lane_ok is True
+    assert parsed.format_reask_eligible is True
+
+    no_offender = parse_session_output(
+        "LANE L0 VERDICT: PASS\nLANE L0 CLAUSE 1: PASS — ok\n"
+        "LANE L1 VERDICT: PASS\nLANE L1 CLAUSE 1: PASS — ok\n"
+        "CROSS-LANE FINDING: low | lanes: L0,L1 | duplicated helper\n",
+        members=members[:2],
+        clauses=clauses,
+    )
+    assert [verdict.verdict.value for verdict in no_offender.verdicts] == [
+        "BLOCK",
+        "BLOCK",
+    ]
+
+    unreadable = parse_session_output(
+        "LANE L0 VERDICT: PASS\nLANE L0 CLAUSE 1: PASS — ok\n"
+        "CROSS-LANE: MAYBE\n",
+        members=members[:1],
+        clauses=clauses,
+    )
+    assert unreadable.cross_lane_ok is False
+    assert unreadable.verdicts[0].verdict.value == "PASS"
+    assert unreadable.format_reask_eligible is True
+
+    # The one re-ask's cross-lane section replaces the unreadable first one.
+    repaired = parse_session_output(
+        "LANE L0 VERDICT: PASS\nLANE L0 CLAUSE 1: PASS — ok\n"
+        "CROSS-LANE: MAYBE\n",
+        members=members[:1],
+        clauses=clauses,
+        cross_lane_text="CROSS-LANE: NONE\n",
+    )
+    assert repaired.cross_lane_ok is True
+    assert repaired.format_reask_eligible is False
+
+
+def test_session_review_records_one_bound_verdict_per_lane(
+    isolated: Path, dispatch_posture: Path, tmp_path: Path
+) -> None:
+    """Closest: ``test_ported_owner_reviewer_chain_respects_fallback_budget``.
+
+    That test drives the ordinary single-run review engine end to end.  A
+    session has no single run to assert against: it must call the reviewer once,
+    write one review row and one binding event per lane, and bind through the
+    seam.  The fake adapter below is the only reviewer; no vendor CLI runs.
+    """
+    from saberops.control_plane.policy import (
+        freeze_control_plane_policy,
+        load_control_plane_policy,
+    )
+    from saberops.review_session import (
+        SESSION_COMPLETED_EVENT,
+        SESSION_STARTED_EVENT,
+        SESSION_VERDICT_EVENT,
+        ReviewSessionEngine,
+        build_session_tree,
+    )
+    from saberops.workers.registry import AdapterRegistry
+
+    repo, base, shas = _session_commits(tmp_path, 4)
+    frozen = freeze_control_plane_policy(load_control_plane_policy())
+    db = Database(tmp_path / "session.db")
+    lanes = _seed_session_lanes(db, repo, base, shas, frozen)
+    adapter = _SessionAdapter([_session_answer(shas)])
+
+    engine = ReviewSessionEngine(registry=AdapterRegistry([adapter]))
+    outcome = engine.run_session(
+        repo=repo,
+        base_sha=base,
+        lanes=lanes,
+        reviewer_override=WorkerCandidate(
+            provider=_R3E1_PROVIDER, model="session-reviewer"
+        ),
+    )
+
+    assert outcome.error is None
+    assert len(outcome.reviews) == 4
+    assert {review.verdict.value for _, review in outcome.reviews} == {"PASS"}
+    assert len(adapter.calls) == 1
+    assert outcome.format_reask_used is False
+
+    tree = build_session_tree(
+        repo,
+        base_sha=base,
+        members=[lane.member for lane in lanes],
+        session_id=outcome.session_id,
+        created_at=datetime.fromisoformat(outcome.tree_created_at),
+    )
+    assert tree.combined_sha is not None
+    assert outcome.tree_sha == tree.combined_sha
+    assert outcome.tree_sha not in shas
+
+    for index, sha in enumerate(shas):
+        bound = bound_review(db, f"session-run-{index}", sha)
+        assert bound is not None
+        assert bound.provenance == "session"
+        assert bound.review.verdict.value == "PASS"
+        assert bound.source_ids[0] == outcome.session_id
+        assert bound.source_ids[1]
+        events = db.get_events_by_type(f"session-run-{index}", SESSION_VERDICT_EVENT)
+        assert len(events) == 1
+        payload = events[0].payload
+        assert isinstance(payload, dict)
+        assert payload["session_tree_sha"] == outcome.tree_sha
+        assert payload["candidate_sha"] == sha
+        assert payload["dispatch_evidence_id"] == bound.source_ids[1]
+
+    anchor_events = db.get_events_by_type("session-run-0", SESSION_STARTED_EVENT)
+    assert len(anchor_events) == 1
+    completed = db.get_events_by_type("session-run-0", SESSION_COMPLETED_EVENT)
+    assert len(completed) == 1
+    dispatches = [
+        dispatch
+        for dispatch in db.get_dispatch_evidence_for_run("session-run-0")
+        if dispatch.stage is DispatchStage.REVIEW
+    ]
+    assert len(dispatches) == 1
+    assert dispatches[0].candidate_sha == outcome.tree_sha
+    assert dispatches[0].association_id == outcome.session_id
+
+
+@pytest.mark.parametrize("complete", [True, False])
+def test_session_partial_answer_gets_exactly_one_format_reask(
+    isolated: Path,
+    dispatch_posture: Path,
+    tmp_path: Path,
+    complete: bool,
+) -> None:
+    """Closest: ``test_ported_owner_reviewer_chain_respects_fallback_budget``.
+
+    That test bounds the reviewer *ladder*, one call per reviewer.  This one
+    bounds the session's *format* re-ask: a partial answer is asked exactly once
+    for the missing lane lines; a complete second answer passes, a still
+    incomplete one blocks only the lane it could not read.
+    """
+    from saberops.control_plane.policy import (
+        freeze_control_plane_policy,
+        load_control_plane_policy,
+    )
+    from saberops.review_session import ReviewSessionEngine
+    from saberops.workers.registry import AdapterRegistry
+
+    repo, base, shas = _session_commits(tmp_path, 3)
+    frozen = freeze_control_plane_policy(load_control_plane_policy())
+    db = Database(tmp_path / "session.db")
+    lanes = _seed_session_lanes(db, repo, base, shas, frozen)
+    first = _session_answer(shas, skip={"L2"}).replace(
+        "CROSS-LANE: NONE", "CROSS-LANE: MAYBE"
+    )
+    second = _session_answer(shas) if complete else _session_answer(shas, skip={"L2"})
+    adapter = _SessionAdapter([first, second])
+
+    outcome = ReviewSessionEngine(registry=AdapterRegistry([adapter])).run_session(
+        repo=repo,
+        base_sha=base,
+        lanes=lanes,
+        reviewer_override=WorkerCandidate(
+            provider=_R3E1_PROVIDER, model="session-reviewer"
+        ),
+    )
+
+    assert outcome.error is None
+    assert outcome.format_reask_used is True
+    assert len(adapter.calls) == 2
+    assert outcome.parse is not None
+    assert outcome.parse.cross_lane_ok is True
+    verdicts = {lane_id: review.verdict.value for lane_id, review in outcome.reviews}
+    assert verdicts["L0"] == "PASS"
+    assert verdicts["L1"] == "PASS"
+    assert verdicts["L2"] == ("PASS" if complete else "BLOCK")
+    retries = db.get_events_by_type("session-run-0", "review_session_format_retry")
+    assert len(retries) == 1
+    payload = retries[0].payload
+    assert isinstance(payload, dict)
+    assert payload["usable"] is complete

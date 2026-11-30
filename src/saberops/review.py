@@ -107,12 +107,15 @@ def _diff_chunk_path(chunk: str) -> str | None:
 
 def _bounded_review_diff(
     diff_text: str,
+    budget_bytes: int | None = None,
 ) -> tuple[str, tuple[str, ...]]:
     """Return the diff text that fits the prompt budget and omitted paths.
 
     Splits on ``diff --git`` boundaries so an omission is always a whole file
     (never half a hunk hidden from the reviewer).  Preamble text is kept.
+    A grouped review session passes its smaller per-lane budget explicitly.
     """
+    budget = REVIEW_DIFF_BUDGET_BYTES if budget_bytes is None else budget_bytes
     starts = [match.start() for match in _DIFF_FILE_HEADER.finditer(diff_text)]
     if not starts:
         text = diff_text.strip()
@@ -129,7 +132,7 @@ def _bounded_review_diff(
     for chunk in chunks:
         path = _diff_chunk_path(chunk)
         size = len(chunk.encode("utf-8"))
-        if path is not None and used + size > REVIEW_DIFF_BUDGET_BYTES:
+        if path is not None and used + size > budget:
             omitted.append(path)
             continue
         included.append(chunk)

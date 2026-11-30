@@ -234,6 +234,20 @@ question instead of landing. Stacking is deterministic — recomputing the same
 members reproduces the same commit or abandons the batch — and it runs no gate,
 accepts nothing, moves no target branch and pushes nothing.
 
+`orch batch review BATCH_ID` runs one grouped review session over a stacked
+batch's combined tree (or, with `--member RUN_ID[:LANE_ID] ... --repo . --base
+SHA`, over an ad-hoc set of lanes and a throwaway tree). One reviewer call
+returns one verdict per lane, each bound to that lane's own candidate commit by
+a `review_session_verdict` event, plus a cross-lane finding section. A lane with
+an unreadable section is a `BLOCK` for that lane only after one bounded format
+re-ask; a cross-lane finding blocks only a stated offender, else every lane it
+names. Grouped review is off by default: `orch batch configure --max-lanes N`
+persists the owner setting `review_session_max_lanes` (default `1`, which
+reproduces the ordinary per-run review). The limits are 4 lanes, 40 KB of diff
+per lane, 160 KB per session and 1500 changed lines per lane; a lane over a
+limit is reviewed solo on its own run. The verb reviews only: it runs no gate,
+accepts nothing and lands nothing. It is owner-only and never an MCP tool.
+
 `catch_up` is the read-only handoff for a new planning session. It returns the
 original request, the current candidate commit, the latest gate check and
 review **with the commit each assessed**, any open question, the preserved work
