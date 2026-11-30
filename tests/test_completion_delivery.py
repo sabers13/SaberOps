@@ -2398,3 +2398,366 @@ def test_batch_cli_lists_shows_accepts_and_rejects(
     assert rejected["ok"] is True
     assert rejected["batch"]["status"] == BatchStatus.ABANDONED.value
     assert GitManager.get_head_commit(repo) == base
+
+
+# ---------------------------------------------------------------------------
+# Failure attribution for a failed stack gate (R5)
+# ---------------------------------------------------------------------------
+
+_FAILED_GATE_LOG = "FAILED tests/test_lane.py::test_lane - AssertionError: boom\n"
+
+
+def _fake_attributed_gate(
+    monkeypatch: pytest.MonkeyPatch,
+    decide: Any,
+    *,
+    log_text: str = _FAILED_GATE_LOG,
+    timed_out: bool = False,
+) -> list[Any]:
+    """Gate fake that writes a real log and lets the worktree decide.
+
+    ``decide(worktree, call_index) -> (passed, infra)`` gives each call its own
+    verdict, so one fake can serve the stack gate and every bisection probe.
+    """
+    from saberops.gate_runner import GateReceipt, GateRunner, GateScratchBackend
+    from saberops.models import GateScratchMode
+
+    calls: list[Any] = []
+
+    def fake_run(
+        self: Any,
+        request: Any,
+        *,
+        post_gate_sha_resolver: Any = None,
+        disk_guard: Any = None,
+    ) -> Any:
+        _ = (self, disk_guard)
+        calls.append(request)
+        sha, clean = (
+            post_gate_sha_resolver()
+            if post_gate_sha_resolver is not None
+            else (request.candidate_sha, True)
+        )
+        if timed_out:
+            passed, infra = False, False
+        else:
+            passed, infra = decide(Path(request.target_repo), len(calls) - 1)
+        evidence = Path(request.evidence_dir)
+        evidence.mkdir(parents=True, exist_ok=True)
+        log = evidence / f"{request.log_digest_label}-{len(calls)}.log"
+        log.write_text(log_text, encoding="utf-8")
+        return GateReceipt(
+            requested_scratch_mode=GateScratchMode.DISK,
+            actual_scratch_backend=GateScratchBackend.DISK,
+            fallback_reason=None,
+            scratch_path="",
+            candidate_sha=request.candidate_sha,
+            post_gate_candidate_sha=sha,
+            post_gate_worktree_clean=clean,
+            gate_command=request.gate_command,
+            exit_code=0 if passed else 1,
+            start_timestamp=_BATCH_CREATED,
+            end_timestamp=_BATCH_CREATED,
+            duration_seconds=0.0,
+            log_path=str(log),
+            log_digest="",
+            stdout_excerpt="",
+            stderr_excerpt="" if passed else "fake stack gate failure",
+            timed_out=timed_out,
+            launch_failed=infra,
+        )
+
+    monkeypatch.setattr(GateRunner, "run", fake_run)
+    return calls
+
+
+def test_batch_gate_failure_attributes_a_decisive_lane_without_a_second_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Closest: ``test_batch_gate_failure_leaves_the_target_at_base``.
+
+    That test covers a failure with no evidence at all.  It cannot assert what
+    R5 adds, because its fake gate writes no log and names no failed test, so
+    there is nothing an attributor could read.  This uses a real log and a
+    decisive static result: one lane leaves as ``GATE_SUSPECT`` and the gate is
+    not run a second time.
+    """
+    from saberops.failure_attribution import AttributionLane, StaticAttribution
+    from saberops.merge_queue import (
+        AttributionOutcome,
+        BatchStatus,
+        MemberStatus,
+        MergeQueueError,
+        accept_batch,
+        batch_events,
+        batch_members,
+        get_batch,
+    )
+
+    repo, base, db, batch, members = _batch_fixture(tmp_path)
+    calls = _fake_attributed_gate(
+        monkeypatch, lambda _worktree, _index: (False, False)
+    )
+    cas_calls = _count_cas(monkeypatch)
+    target_lane, target_run, target_sha = members[1]
+
+    def attributor(
+        *,
+        repo: Path,
+        base_sha: str,
+        head_sha: str,
+        gate_log: Path,
+        lanes: Any,
+    ) -> StaticAttribution:
+        _ = (repo, base_sha, head_sha, gate_log, lanes)
+        return StaticAttribution(
+            decisive=AttributionLane(
+                lane_id=target_lane,
+                run_id=target_run,
+                candidate_sha=target_sha,
+            ),
+            invoked=True,
+        )
+
+    result = accept_batch(db, batch.batch_id, attributor=attributor)
+
+    assert result.accepted is False
+    assert result.attribution is not None
+    assert result.attribution.outcome is AttributionOutcome.ATTRIBUTED
+    assert result.attribution.method == "static"
+    assert result.attribution.gates_run == 0
+    assert result.error is not None and target_run in result.error
+    assert len(calls) == 1  # no bisection gate
+    assert cas_calls == []
+    assert GitManager.get_head_commit(repo) == base
+    stored = get_batch(db, batch.batch_id)
+    assert stored is not None
+    assert stored.status == BatchStatus.GATE_FAILED
+    statuses = {
+        member.run_id: member.status for member in batch_members(db, batch.batch_id)
+    }
+    assert statuses[target_run] == MemberStatus.GATE_SUSPECT
+    assert {status for run_id, status in statuses.items() if run_id != target_run} == {
+        MemberStatus.STACKED
+    }
+    attributed = [
+        event
+        for event in batch_events(db, batch.batch_id)
+        if event.kind == "batch_gate_attributed"
+    ]
+    assert len(attributed) == 1
+    assert attributed[0].payload["method"] == "static"
+    assert attributed[0].payload["attributed_run_ids"] == [target_run]
+
+    # A dropped member changes membership, so the same batch cannot gate again;
+    # the owner creates a new batch from the repaired lanes.
+    with pytest.raises(MergeQueueError, match="GATE_SUSPECT"):
+        accept_batch(db, batch.batch_id, attributor=attributor)
+
+
+def test_batch_gate_infra_retries_once_then_accepts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Closest: ``test_batch_gate_failure_leaves_the_target_at_base``.
+
+    It has one deterministic failure and no retry.  An ``INFRA`` result must be
+    retried exactly once, and a retry that passes must continue to a normal
+    landing instead of being reported as a lane failure.
+    """
+    from saberops.merge_queue import (
+        BatchStatus,
+        accept_batch,
+        batch_events,
+        get_batch,
+    )
+
+    repo, _base, db, batch, _members = _batch_fixture(tmp_path)
+    calls = _fake_attributed_gate(
+        monkeypatch,
+        lambda _worktree, index: (index >= 1, index == 0),
+    )
+    cas_calls = _count_cas(monkeypatch)
+
+    result = accept_batch(db, batch.batch_id)
+
+    assert result.accepted is True, result.error
+    assert len(calls) == 2
+    assert cas_calls == [("refs/heads/main", batch.base_sha, batch.combined_sha)]
+    stored = get_batch(db, batch.batch_id)
+    assert stored is not None
+    assert stored.status == BatchStatus.LANDED
+    kinds = [event.kind for event in batch_events(db, batch.batch_id)]
+    assert "batch_gate_retry" in kinds
+    assert "batch_gate_infrastructure" not in kinds
+    assert "batch_gate_attributed" not in kinds
+
+
+def test_batch_gate_infra_is_retried_once_and_never_attributed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Closest: ``test_batch_gate_failure_leaves_the_target_at_base``.
+
+    It never produces an infrastructure result.  This repeats one twice: the
+    engine retries once, stops, and must not blame or drop a lane even when an
+    attributor is available.
+    """
+    from saberops.merge_queue import (
+        AttributionOutcome,
+        BatchStatus,
+        MemberStatus,
+        accept_batch,
+        batch_events,
+        batch_members,
+        get_batch,
+    )
+
+    repo, base, db, batch, _members = _batch_fixture(tmp_path)
+    calls = _fake_attributed_gate(
+        monkeypatch, lambda _worktree, _index: (False, True)
+    )
+    cas_calls = _count_cas(monkeypatch)
+
+    def exploding(**kwargs: Any) -> Any:
+        raise AssertionError("an INFRA gate must never be attributed")
+
+    result = accept_batch(db, batch.batch_id, attributor=exploding)
+
+    assert result.accepted is False
+    assert result.attribution is not None
+    assert result.attribution.outcome is AttributionOutcome.INFRASTRUCTURE
+    assert len(calls) == 2  # the first attempt plus exactly one retry
+    assert cas_calls == []
+    assert GitManager.get_head_commit(repo) == base
+    stored = get_batch(db, batch.batch_id)
+    assert stored is not None
+    assert stored.status == BatchStatus.GATE_FAILED
+    assert {member.status for member in batch_members(db, batch.batch_id)} == {
+        MemberStatus.STACKED
+    }
+    kinds = [event.kind for event in batch_events(db, batch.batch_id)]
+    assert kinds.count("batch_gate_retry") == 1
+    assert "batch_gate_infrastructure" in kinds
+    assert "batch_gate_attributed" not in kinds
+    assert result.error is not None and "not attributed" in result.error
+
+
+def test_batch_gate_pairwise_failure_reports_an_interaction_and_drops_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Closest: ``test_batch_gate_failure_leaves_the_target_at_base``.
+
+    That test asserts a bare failure with no attribution.  A pairwise failure
+    needs three distinct gate verdicts (full stack, prefix one, prefix two), so
+    extending the single-call fake would hide the bisection it must prove.
+    """
+    from saberops.failure_attribution import StaticAttribution
+    from saberops.merge_queue import (
+        AttributionOutcome,
+        BatchStatus,
+        MemberStatus,
+        accept_batch,
+        batch_events,
+        batch_members,
+        get_batch,
+    )
+
+    repo, base, db, batch, members = _batch_fixture(tmp_path)
+
+    def decide(worktree: Path, _index: int) -> tuple[bool, bool]:
+        pair = (worktree / "file0.txt").exists() and (worktree / "file1.txt").exists()
+        return (not pair, False)
+
+    calls = _fake_attributed_gate(monkeypatch, decide)
+    cas_calls = _count_cas(monkeypatch)
+
+    def inconclusive(**kwargs: Any) -> StaticAttribution:
+        return StaticAttribution(invoked=True)
+
+    result = accept_batch(db, batch.batch_id, attributor=inconclusive)
+
+    assert result.accepted is False
+    assert result.attribution is not None
+    assert result.attribution.outcome is AttributionOutcome.INTERACTION
+    assert result.attribution.gates_run == 2
+    assert result.attribution.budget == 2
+    assert len(calls) == 3  # full stack plus ceil(log2 3) = 2 prefix probes
+    assert cas_calls == []
+    assert GitManager.get_head_commit(repo) == base
+    assert {member.status for member in batch_members(db, batch.batch_id)} == {
+        MemberStatus.STACKED
+    }
+    stored = get_batch(db, batch.batch_id)
+    assert stored is not None
+    assert stored.status == BatchStatus.GATE_FAILED
+    interactions = [
+        event
+        for event in batch_events(db, batch.batch_id)
+        if event.kind == "batch_gate_interaction"
+    ]
+    assert len(interactions) == 1
+    assert interactions[0].payload["named_run_ids"] == [
+        members[0][1],
+        members[1][1],
+    ]
+    assert result.attribution.dropped_run_ids == ()
+    assert result.error is not None and "no member was dropped" in result.error
+
+
+def test_batch_gate_bisection_names_a_single_offender(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Closest: ``test_batch_gate_failure_attributes_a_decisive_lane...``.
+
+    That test proves the static path with zero extra gates.  This proves the
+    bisection fallback can still name one lane (prefix one fails), which the
+    static path cannot exercise.
+    """
+    from saberops.failure_attribution import StaticAttribution
+    from saberops.merge_queue import (
+        AttributionOutcome,
+        BatchStatus,
+        MemberStatus,
+        accept_batch,
+        batch_events,
+        batch_members,
+        get_batch,
+    )
+
+    repo, base, db, batch, members = _batch_fixture(tmp_path)
+    offender_lane, offender_run, _sha = members[0]
+
+    def decide(worktree: Path, _index: int) -> tuple[bool, bool]:
+        return (not (worktree / "file0.txt").exists(), False)
+
+    calls = _fake_attributed_gate(monkeypatch, decide)
+    cas_calls = _count_cas(monkeypatch)
+
+    def inconclusive(**kwargs: Any) -> StaticAttribution:
+        return StaticAttribution(invoked=True)
+
+    result = accept_batch(db, batch.batch_id, attributor=inconclusive)
+
+    assert result.accepted is False
+    assert result.attribution is not None
+    assert result.attribution.outcome is AttributionOutcome.ATTRIBUTED
+    assert result.attribution.method == "bisection"
+    assert result.attribution.gates_run == 1
+    assert result.attribution.budget == 2
+    assert len(calls) == 2  # full stack plus one decisive prefix probe
+    assert cas_calls == []
+    assert GitManager.get_head_commit(repo) == base
+    stored = get_batch(db, batch.batch_id)
+    assert stored is not None
+    assert stored.status == BatchStatus.GATE_FAILED
+    statuses = {
+        member.run_id: member.status for member in batch_members(db, batch.batch_id)
+    }
+    assert statuses[offender_run] == MemberStatus.GATE_SUSPECT
+    attributed = [
+        event
+        for event in batch_events(db, batch.batch_id)
+        if event.kind == "batch_gate_attributed"
+    ]
+    assert len(attributed) == 1
+    assert attributed[0].payload["method"] == "bisection"
+    assert attributed[0].payload["attributed_lanes"] == [offender_lane]

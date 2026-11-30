@@ -1,7 +1,7 @@
 # ADR-0127: Reviewed lanes land as one batch, gated and accepted once
 
-- **Status:** Accepted. Implemented in phase 1.1 lane R4 (H72); amends
-  [ADR-0008](0008-candidate-bound-acceptance.md) rule 2.
+- **Status:** Accepted. Implemented in phase 1.1 lanes R4 (H72) and R5 (H73);
+  amends [ADR-0008](0008-candidate-bound-acceptance.md) rule 2.
 - **Date:** 2026-11-29
 - **Decider:** Saber (owner). Answer to the grouped-review and merge-queue
   design: "all recommended"; implementation authorized by the later
@@ -108,13 +108,26 @@ recommended decisions on 2026-11-29.
    stack gate receipt. A gated batch reserves the target only against scheduler
    auto-accept; a manual acceptance always wins and invalidates the waiting
    batch instead of being queued behind it.
+9. **A failed stack gate is attributed before any lane is blamed** (lane R5,
+   design report §5). An `INFRA` or `TIMEOUT` outcome is retried exactly once,
+   is never attributed and is never bisected. A plain `FAIL` first runs the
+   repository's static `scripts/attribute_failures.py` evidence; exactly one
+   high-confidence member lane with no interaction, glue or unattributed
+   section is decisive, marks that member `GATE_SUSPECT` and runs no second
+   gate. Otherwise prefix bisection gates `base+L1..Lk` within a hard
+   `ceil(log2 N)` extra-gate budget: a one-member failing prefix (or a failing
+   single-lane probe) is dropped, while a longer minimal failing prefix is an
+   interaction reported to the owner with no drops. A missing gate log is no
+   evidence, so nothing is attributed. A dropped member needs a new batch:
+   changing membership changes the combined commit, and this ADR does not
+   re-purpose the existing batch run for a different candidate.
 
 Out of scope, per the design report: an external merge-queue service, forge
 APIs, push, PR, conflict resolution, rebase or octopus landings, per-lane undo
 inside a batch, a new scheduler loop, web acceptance pages, pairing or
 cross-project batches, and batched implementation (one worker per lane stays
-untouched). Failure attribution and prefix bisection, grouped review sessions,
-and plan-driven batch formation are later lanes.
+untouched). Grouped review sessions and plan-driven batch formation are later
+lanes.
 
 ## 3. Owner's words
 
@@ -135,9 +148,10 @@ and plan-driven batch formation are later lanes.
   combined tree is still gate-verified as a whole.
 - A bad or rejected lane blocks only itself in the sense that it cannot join the
   batch; because it has no per-lane review of the combined tree, the batch fails
-  closed before the gate rather than landing a lane the owner rejected. Dropping
-  a member after a gate failure (attribution and re-basing) is the later
-  failure-attribution lane.
+  closed before the gate rather than landing a lane the owner rejected. After a
+  failed gate, R5 attribution names at most one lane from static evidence or a
+  bounded prefix bisection and marks it `GATE_SUSPECT`; it never guesses an
+  interaction and never attributes an infrastructure or timeout result.
 - A landed batch is less granularly reversible by design: `orch accept --undo`
   on one member refuses, and the whole batch is undone together. Every member
   candidate branch and its evidence stay intact.
@@ -153,3 +167,7 @@ and plan-driven batch formation are later lanes.
   member, and a rejected member blocks; whole-batch undo restores the base, marks
   every member undone and a per-member undo refuses; and the
   `orch batch list|show|accept|reject|undo` surface drives the same records.
+  R5 adds evidence in `tests/test_completion_delivery.py`: a decisive static
+  result drops one `GATE_SUSPECT` lane with no second gate, an `INFRA` result is
+  retried once and never attributed or dropped, a pairwise failure is reported
+  with no drops, and bisection can still name a single offender.

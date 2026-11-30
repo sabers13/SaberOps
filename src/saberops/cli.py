@@ -4932,6 +4932,11 @@ def _batch_accept_payload(result: Any) -> dict[str, Any]:
         "receipt_digest": result.receipt_digest,
         "summary": result.summary,
         "error": result.error,
+        "attribution": (
+            asdict(result.attribution)
+            if getattr(result, "attribution", None) is not None
+            else None
+        ),
     }
 
 

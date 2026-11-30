@@ -1,5 +1,5 @@
 {
-  "logic_lines": 192528,
-  "suppression_comments": 398,
-  "reason": "R2 grouped review session engine and R4 batch gate and acceptance: session tree reuse, per-lane parser, derived batch verdict, stack gate and receipt, one-CAS acceptance with member records, whole-batch undo, CLI surface, and their tests"
+  "logic_lines": 193679,
+  "suppression_comments": 400,
+  "reason": "R5 batch gate failure attribution: static attribution, bounded prefix bisection, INFRA/TIMEOUT retry-once, interaction report, tests"
 }

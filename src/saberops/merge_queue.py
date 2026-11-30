@@ -68,16 +68,22 @@ landed batch; the refusal says so rather than pretending otherwise.
 What this module deliberately does not do
 -----------------------------------------
 No review session engine (grouped review stays off, ``review_session_max_lanes``
-default 1), no automatic batch formation, no scheduler hook, no failure
-attribution/bisection (R5), no push and no PR.  The owner explicitly runs
-``orch batch create`` and ``orch batch stack``; ``orch batch accept`` is one
-owner action for the whole set.
+default 1), no automatic batch formation, no scheduler hook, no push and no PR.
+The owner explicitly runs ``orch batch create`` and ``orch batch stack``;
+``orch batch accept`` is one owner action for the whole set.
+
+A failed stack gate is attributed before anything is blamed: static evidence
+from ``scripts/attribute_failures.py`` first, prefix bisection only when it is
+inconclusive, and ``INFRA``/``TIMEOUT`` is retried once and never attributed.
+A decisive lane is marked ``GATE_SUSPECT`` and the batch stays failed; an
+interaction is reported to the owner with no drops (lane R5).
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import math
 import sqlite3
 import uuid
 from collections.abc import Iterator, Sequence
@@ -93,8 +99,16 @@ from saberops.candidate_lifecycle import (
     find_matching_rejection_event,
     identical_rejected_candidate,
 )
-from saberops.config import reconstruct_run_config
+from saberops.config import RunConfig, reconstruct_run_config
 from saberops.db import current_iso_timestamp
+from saberops.failure_attribution import (
+    AttributionLane,
+    GateOutcome,
+    StaticAttribution,
+    StaticAttributor,
+    classify_gate_outcome,
+    static_attribution,
+)
 from saberops.gate_receipt import find_valid_receipt, record_receipt, run_config_for_receipt
 from saberops.gate_runner import (
     GateProtectionResult,
@@ -130,8 +144,12 @@ __all__ = [
     "EVENT_BATCH_ACCEPT_FAILED",
     "EVENT_BATCH_ACCEPTED",
     "EVENT_BATCH_CREATED",
+    "EVENT_BATCH_GATE_ATTRIBUTED",
     "EVENT_BATCH_GATE_FAILED",
+    "EVENT_BATCH_GATE_INFRA",
+    "EVENT_BATCH_GATE_INTERACTION",
     "EVENT_BATCH_GATE_PASSED",
+    "EVENT_BATCH_GATE_RETRY",
     "EVENT_BATCH_GATE_STARTED",
     "EVENT_BATCH_REJECTED",
     "EVENT_BATCH_RUN",
@@ -146,8 +164,11 @@ __all__ = [
     "EVENT_STACK_PROTECTION_BLOCKED",
     "EVENT_STACK_RECOMPUTE_MISMATCH",
     "EVENT_STACK_STARTED",
+    "MAX_GATE_INFRA_RETRIES",
     "MIN_BATCH",
+    "AttributionOutcome",
     "BatchAcceptResult",
+    "BatchAttributionResult",
     "BatchConflict",
     "BatchEvent",
     "BatchGateResult",
@@ -161,6 +182,7 @@ __all__ = [
     "MergeQueueError",
     "StackResult",
     "accept_batch",
+    "attribute_batch_gate_failure",
     "batch_events",
     "batch_for_member_run",
     "batch_members",
@@ -185,6 +207,10 @@ _log = logging.getLogger(__name__)
 #: per-lane landing path stays cheaper.  (Design report §7.5, owner decision 6.)
 MIN_BATCH = 3
 
+#: One retry for an ``INFRA``/``TIMEOUT`` stack gate.  It is not a lane's fault,
+#: so it is retried exactly once and never attributed or bisected (report §5).
+MAX_GATE_INFRA_RETRIES = 1
+
 #: Private branch namespace for one batch's combined commit.
 BATCH_BRANCH_PREFIX = "merge/"
 
@@ -208,6 +234,10 @@ EVENT_REVIEW_DERIVATION_FAILED = "batch_review_derivation_failed"
 EVENT_BATCH_GATE_STARTED = "batch_gate_started"
 EVENT_BATCH_GATE_PASSED = "batch_gate_passed"
 EVENT_BATCH_GATE_FAILED = "batch_gate_failed"
+EVENT_BATCH_GATE_RETRY = "batch_gate_retry"
+EVENT_BATCH_GATE_ATTRIBUTED = "batch_gate_attributed"
+EVENT_BATCH_GATE_INTERACTION = "batch_gate_interaction"
+EVENT_BATCH_GATE_INFRA = "batch_gate_infrastructure"
 EVENT_BATCH_ACCEPTED = "batch_accepted"
 EVENT_BATCH_ACCEPT_FAILED = "batch_accept_failed"
 EVENT_BATCH_REJECTED = "batch_rejected"
@@ -418,6 +448,39 @@ class BatchGateResult:
     reused: bool = False
     failure: str | None = None
     notes: tuple[str, ...] = field(default_factory=tuple)
+    gate_attempts: int = 1
+    retried: bool = False
+
+
+class AttributionOutcome(StrEnum):
+    """What failure attribution could conclude about a failed stack gate."""
+
+    ATTRIBUTED = "ATTRIBUTED"
+    INTERACTION = "INTERACTION"
+    INFRASTRUCTURE = "INFRASTRUCTURE"
+    NOT_ATTRIBUTABLE = "NOT_ATTRIBUTABLE"
+    NOT_FAILED = "NOT_FAILED"
+
+
+@dataclass(frozen=True)
+class BatchAttributionResult:
+    """Outcome of attributing one failed batch stack gate.
+
+    ``ATTRIBUTED`` names exactly one dropped member (``GATE_SUSPECT``);
+    ``INTERACTION`` names the lanes the owner must inspect and drops nothing;
+    ``INFRASTRUCTURE`` means the gate was not a lane's fault and nothing was
+    dropped; ``NOT_ATTRIBUTABLE`` means there was no failure evidence to read.
+    """
+
+    batch: BatchRecord
+    outcome: AttributionOutcome
+    method: str | None = None
+    dropped_run_ids: tuple[str, ...] = ()
+    named_run_ids: tuple[str, ...] = ()
+    gates_run: int = 0
+    budget: int = 0
+    owner_report: str | None = None
+    notes: tuple[str, ...] = field(default_factory=tuple)
 
 
 @dataclass(frozen=True)
@@ -433,6 +496,7 @@ class BatchAcceptResult:
     summary: str = ""
     error: str | None = None
     members: tuple[BatchMemberRecord, ...] = ()
+    attribution: BatchAttributionResult | None = None
 
 
 @dataclass(frozen=True)
@@ -1929,6 +1993,73 @@ def _refuse_batch_gate(batch: BatchRecord, reason: str) -> NoReturn:
     )
 
 
+def _execute_stack_gate(
+    repo: Path,
+    *,
+    base_sha: str,
+    candidate_sha: str,
+    changed_files: tuple[str, ...],
+    config: RunConfig,
+    evidence_dir: Path,
+    label: str,
+    runner: GateRunner | None,
+) -> tuple[GateReceipt | None, str | None]:
+    """Run one gate on a temporary worktree at exactly ``candidate_sha``.
+
+    The worktree is always removed again.  A typed infrastructure/preflight
+    failure or an unexpected exception returns ``(None, reason)``; a completed
+    gate returns its receipt, even when the receipt did not pass.  Nothing is
+    recorded in the database here, so a bisection probe cannot create receipt
+    or acceptance evidence for a tree that never lands.
+    """
+    worktree = (
+        GitManager.get_default_worktree_base(repo)
+        / f"batch-gate-{uuid.uuid4().hex[:8]}"
+    )
+    try:
+        created = GitManager.create_detached_worktree(
+            repo, worktree, candidate_sha
+        )
+    except Exception as exc:  # noqa: BLE001 - an unreadable tree fails closed
+        return None, f"stack gate worktree could not be created: {exc}"
+    request = GateRunnerRequest(
+        target_repo=created,
+        gate_command=config.gate_command,
+        timeout=config.gate_timeout,
+        frozen_gate_scratch_mode=config.gate_scratch_mode,
+        candidate_sha=candidate_sha,
+        expected_post_gate_sha=candidate_sha,
+        evidence_dir=evidence_dir,
+        log_digest_label=label,
+        base_sha=base_sha,
+        changed_files=changed_files,
+    )
+    receipt: GateReceipt | None = None
+    failure: str | None = None
+    try:
+        active_runner = runner if runner is not None else GateRunner()
+        try:
+            receipt = active_runner.run(
+                request,
+                post_gate_sha_resolver=lambda: (
+                    GitManager.get_head_commit(created),
+                    GitManager.is_clean(created),
+                ),
+            )
+        except GateScratchPreflightError as exc:
+            failure = f"stack gate preflight blocked: {exc}"
+        except GateRunnerInfrastructureError as exc:
+            failure = f"stack gate infrastructure failure: {exc}"
+        except Exception as exc:  # noqa: BLE001 - fail closed, no second launch
+            failure = f"stack gate raised unexpected exception: {exc}"
+    finally:
+        try:
+            GitManager.remove_worktree(repo, created)
+        except Exception:  # noqa: BLE001 - cleanup never rewrites a verdict
+            _log.warning("could not remove batch gate worktree %s", created)
+    return receipt, failure
+
+
 def gate_batch(
     db: Any,
     batch_id: str,
@@ -1959,6 +2090,17 @@ def gate_batch(
     if batch.combined_sha is None:
         raise MergeQueueError(
             f"batch {batch_id} is not stacked; run `orch batch stack` first"
+        )
+    suspected = [
+        member
+        for member in batch_members(db, batch_id)
+        if member.status is MemberStatus.GATE_SUSPECT
+    ]
+    if suspected:
+        names = ", ".join(member.run_id for member in suspected)
+        raise MergeQueueError(
+            f"batch {batch_id} has GATE_SUSPECT member(s) {names}; repair them "
+            "and create a new batch from the repaired and remaining lanes"
         )
     repo = Path(batch.target_repo)
     if not GitManager.is_git_repo(repo):
@@ -2019,46 +2161,49 @@ def gate_batch(
             "members": [member.run_id for member in stacked],
         },
     )
-    worktree = (
-        GitManager.get_default_worktree_base(repo)
-        / f"batch-gate-{batch_id}-{uuid.uuid4().hex[:8]}"
-    )
-    created = GitManager.create_detached_worktree(repo, worktree, batch.combined_sha)
-    request = GateRunnerRequest(
-        target_repo=created,
-        gate_command=config.gate_command,
-        timeout=config.gate_timeout,
-        frozen_gate_scratch_mode=config.gate_scratch_mode,
-        candidate_sha=batch.combined_sha,
-        expected_post_gate_sha=batch.combined_sha,
-        evidence_dir=evidence_dir,
-        log_digest_label=f"gate-{run.id}",
-        base_sha=batch.base_sha,
-        changed_files=_changed_paths_for(repo, batch.base_sha, stacked),
-    )
+    changed_files = _changed_paths_for(repo, batch.base_sha, stacked)
     receipt: GateReceipt | None = None
     failure: str | None = None
-    try:
-        active_runner = runner if runner is not None else GateRunner()
-        try:
-            receipt = active_runner.run(
-                request,
-                post_gate_sha_resolver=lambda: (
-                    GitManager.get_head_commit(created),
-                    GitManager.is_clean(created),
+    gates_run = 0
+    while True:
+        gates_run += 1
+        receipt, failure = _execute_stack_gate(
+            repo,
+            base_sha=batch.base_sha,
+            candidate_sha=batch.combined_sha,
+            changed_files=changed_files,
+            config=config,
+            evidence_dir=evidence_dir,
+            label=f"gate-{run.id}",
+            runner=runner,
+        )
+        outcome = classify_gate_outcome(receipt, failure)
+        if (
+            outcome in (GateOutcome.INFRA, GateOutcome.TIMEOUT)
+            and gates_run <= MAX_GATE_INFRA_RETRIES
+        ):
+            _record_event(
+                db,
+                batch_id=batch_id,
+                kind=EVENT_BATCH_GATE_RETRY,
+                event_key=(
+                    f"batch_gate_retry:{batch_id}:{batch.combined_sha}:{gates_run}"
                 ),
+                payload={
+                    "batch_id": batch_id,
+                    "run_id": run.id,
+                    "candidate_sha": batch.combined_sha,
+                    "base_sha": batch.base_sha,
+                    "attempt": gates_run,
+                    "outcome": outcome.value,
+                    "failure": failure,
+                    "timed_out": bool(
+                        receipt is not None and receipt.timed_out
+                    ),
+                },
             )
-        except GateScratchPreflightError as exc:
-            failure = f"stack gate preflight blocked: {exc}"
-        except GateRunnerInfrastructureError as exc:
-            failure = f"stack gate infrastructure failure: {exc}"
-        except Exception as exc:  # noqa: BLE001 - fail closed, no second launch
-            failure = f"stack gate raised unexpected exception: {exc}"
-    finally:
-        try:
-            GitManager.remove_worktree(repo, created)
-        except Exception:  # noqa: BLE001 - cleanup never rewrites a verdict
-            _log.warning("could not remove batch gate worktree %s", created)
+            continue
+        break
     if receipt is not None and failure is None:
         try:
             db.record_event(run.id, "gate_receipt", payload=receipt.as_dict())
@@ -2124,6 +2269,16 @@ def gate_batch(
                 passed=True,
                 receipt_digest=receipt_digest or None,
                 receipt=receipt,
+                notes=(
+                    ("the target branch was not moved",)
+                    if gates_run == 1
+                    else (
+                        "the target branch was not moved",
+                        f"the gate passed on retry {gates_run}",
+                    )
+                ),
+                gate_attempts=gates_run,
+                retried=gates_run > 1,
             )
         if failure is None:
             failure = (
@@ -2131,6 +2286,7 @@ def gate_batch(
             )
     if failure is None:
         failure = "stack gate produced no receipt"
+    outcome = classify_gate_outcome(receipt, failure)
     failed = _update_batch(db, batch_id, status=BatchStatus.GATE_FAILED, now=now)
     _record_event(
         db,
@@ -2143,6 +2299,11 @@ def gate_batch(
             "candidate_sha": batch.combined_sha,
             "base_sha": batch.base_sha,
             "failure": failure,
+            "outcome": outcome.value,
+            "timed_out": bool(receipt is not None and receipt.timed_out),
+            "log_path": receipt.log_path if receipt is not None else None,
+            "gates_run": gates_run,
+            "retried": gates_run > 1,
             "exit_code": receipt.exit_code if receipt is not None else None,
             "stderr_excerpt": (
                 receipt.stderr_excerpt if receipt is not None else ""
@@ -2155,6 +2316,511 @@ def gate_batch(
         receipt=receipt,
         failure=failure,
         notes=("the target branch was not moved",),
+        gate_attempts=gates_run,
+        retried=gates_run > 1,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Failure attribution for a failed stack gate
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _BisectResult:
+    """One prefix-bisection run: an offender, an interaction, or infra."""
+
+    offender: BatchMemberRecord | None = None
+    interaction: tuple[BatchMemberRecord, ...] = ()
+    gates_run: int = 0
+    budget: int = 0
+    infrastructure: GateOutcome | None = None
+    note: str | None = None
+
+
+def _latest_gate_failure(
+    db: Any, batch_id: str, combined_sha: str
+) -> BatchEvent | None:
+    """The newest failed-gate event recorded for exactly ``combined_sha``."""
+    for event in reversed(batch_events(db, batch_id)):
+        if (
+            event.kind == EVENT_BATCH_GATE_FAILED
+            and event.payload.get("candidate_sha") == combined_sha
+        ):
+            return event
+    return None
+
+
+def _member_by_run(
+    members: Sequence[BatchMemberRecord], run_id: str
+) -> BatchMemberRecord | None:
+    return next((member for member in members if member.run_id == run_id), None)
+
+
+def _attribution_lanes(
+    members: Sequence[BatchMemberRecord],
+) -> tuple[AttributionLane, ...]:
+    return tuple(
+        AttributionLane(
+            lane_id=member.lane_id,
+            run_id=member.run_id,
+            candidate_sha=member.candidate_sha,
+        )
+        for member in members
+    )
+
+
+def _attribute_static(
+    batch: BatchRecord,
+    members: Sequence[BatchMemberRecord],
+    gate_log: Path,
+    attributor: StaticAttributor | None,
+) -> StaticAttribution:
+    """Run the injected or repository static attributor over the members."""
+    lanes = _attribution_lanes(members)
+    repo = Path(batch.target_repo)
+    combined = batch.combined_sha or ""
+    if attributor is None:
+        return static_attribution(
+            repo=repo,
+            base_sha=batch.base_sha,
+            head_sha=combined,
+            gate_log=gate_log,
+            lanes=lanes,
+        )
+    return attributor(
+        repo=repo,
+        base_sha=batch.base_sha,
+        head_sha=combined,
+        gate_log=gate_log,
+        lanes=lanes,
+    )
+
+
+def _mark_gate_suspect(
+    db: Any,
+    batch: BatchRecord,
+    member: BatchMemberRecord,
+    *,
+    method: str,
+    gates_run: int,
+    budget: int,
+    report: str,
+    evidence: dict[str, Any],
+    now: datetime | None,
+) -> BatchAttributionResult:
+    """Drop exactly one attributed member and record why, without a re-stack.
+
+    The combined commit cannot change under the existing batch run: membership
+    changes need a new batch.  So the member is marked ``GATE_SUSPECT`` and the
+    repair is routed to its worker; the target and every other candidate stay
+    exactly where they were.
+    """
+    combined = batch.combined_sha or ""
+    reason = f"stack gate failure attributed to this lane ({method})"
+    _set_member(
+        db,
+        batch_id=batch.batch_id,
+        run_id=member.run_id,
+        status=MemberStatus.GATE_SUSPECT,
+        drop_reason=reason,
+    )
+    _record_event(
+        db,
+        batch_id=batch.batch_id,
+        kind=EVENT_MEMBER_DROPPED,
+        event_key=(
+            f"member_gate_suspect:{batch.batch_id}:{combined}:{member.run_id}"
+        ),
+        payload={
+            "batch_id": batch.batch_id,
+            "run_id": member.run_id,
+            "lane_id": member.lane_id,
+            "candidate_sha": member.candidate_sha,
+            "reason": reason,
+            "method": method,
+            "gates_run": gates_run,
+        },
+        now=now,
+    )
+    _record_event(
+        db,
+        batch_id=batch.batch_id,
+        kind=EVENT_BATCH_GATE_ATTRIBUTED,
+        event_key=f"batch_gate_attributed:{batch.batch_id}:{combined}",
+        payload={
+            "batch_id": batch.batch_id,
+            "candidate_sha": combined,
+            "base_sha": batch.base_sha,
+            "method": method,
+            "attributed_run_ids": [member.run_id],
+            "attributed_lanes": [member.lane_id],
+            "gates_run": gates_run,
+            "budget": budget,
+            "report": report,
+            **evidence,
+        },
+        now=now,
+    )
+    return BatchAttributionResult(
+        batch=get_batch(db, batch.batch_id) or batch,
+        outcome=AttributionOutcome.ATTRIBUTED,
+        method=method,
+        dropped_run_ids=(member.run_id,),
+        named_run_ids=(member.run_id,),
+        gates_run=gates_run,
+        budget=budget,
+        owner_report=report,
+        notes=("the target branch was not moved; create a new batch to land the rest",),
+    )
+
+
+def _record_interaction(
+    db: Any,
+    batch: BatchRecord,
+    members: Sequence[BatchMemberRecord],
+    *,
+    gates_run: int,
+    budget: int,
+    note: str | None,
+    now: datetime | None,
+) -> BatchAttributionResult:
+    combined = batch.combined_sha or ""
+    named = ", ".join(
+        f"{member.lane_id} ({member.run_id})" for member in members
+    )
+    report = (
+        f"batch {batch.batch_id}: the stack gate failed on {combined[:12]} and "
+        f"attribution could not name one lane. No member was dropped. Inspect "
+        f"the gate log and repair the interaction between {named}."
+    )
+    _record_event(
+        db,
+        batch_id=batch.batch_id,
+        kind=EVENT_BATCH_GATE_INTERACTION,
+        event_key=f"batch_gate_interaction:{batch.batch_id}:{combined}",
+        payload={
+            "batch_id": batch.batch_id,
+            "candidate_sha": combined,
+            "base_sha": batch.base_sha,
+            "named_run_ids": [member.run_id for member in members],
+            "named_lanes": [member.lane_id for member in members],
+            "gates_run": gates_run,
+            "budget": budget,
+            "report": report,
+            "note": note,
+        },
+        now=now,
+    )
+    return BatchAttributionResult(
+        batch=get_batch(db, batch.batch_id) or batch,
+        outcome=AttributionOutcome.INTERACTION,
+        method="bisection" if gates_run else None,
+        named_run_ids=tuple(member.run_id for member in members),
+        gates_run=gates_run,
+        budget=budget,
+        owner_report=report,
+        notes=(
+            "no member was dropped: a pairwise or multi-lane interaction is an "
+            "owner question, not a guess",
+        )
+        + ((note,) if note else ()),
+    )
+
+
+def _record_infrastructure(
+    db: Any,
+    batch: BatchRecord,
+    *,
+    outcome: GateOutcome,
+    failure: str,
+    gates_run: int,
+    retried: bool,
+    now: datetime | None,
+) -> BatchAttributionResult:
+    combined = batch.combined_sha or ""
+    report = (
+        f"batch {batch.batch_id}: the stack gate on {combined[:12]} ended "
+        f"{outcome.value} ({failure}). This is not attributed to any lane; no "
+        "member was dropped. Check the host and re-run `orch batch accept`."
+    )
+    _record_event(
+        db,
+        batch_id=batch.batch_id,
+        kind=EVENT_BATCH_GATE_INFRA,
+        event_key=f"batch_gate_infrastructure:{batch.batch_id}:{combined}",
+        payload={
+            "batch_id": batch.batch_id,
+            "candidate_sha": combined,
+            "base_sha": batch.base_sha,
+            "outcome": outcome.value,
+            "failure": failure,
+            "gates_run": gates_run,
+            "retried": retried,
+            "owner_report": report,
+        },
+        now=now,
+    )
+    return BatchAttributionResult(
+        batch=get_batch(db, batch.batch_id) or batch,
+        outcome=AttributionOutcome.INFRASTRUCTURE,
+        gates_run=gates_run,
+        owner_report=report,
+        notes=("an infrastructure or timeout outcome is never attributed",),
+    )
+
+
+def _prefix_bisection(
+    db: Any,
+    batch: BatchRecord,
+    stacked: Sequence[BatchMemberRecord],
+    *,
+    runner: GateRunner | None,
+) -> _BisectResult:
+    """Gate prefixes of the stack within a hard ``ceil(log2 N)`` gate budget.
+
+    The full stack already failed, so prefix 0 is known to pass and prefix N is
+    known to fail.  A minimal failing prefix of one member is a single offender;
+    a longer minimal prefix is a pairwise/multi-lane interaction and is
+    reported, never guessed.  A prefix gate that is itself ``INFRA``/``TIMEOUT``
+    stops the bisection: no lane is attributed from a broken gate.
+    """
+    repo = Path(batch.target_repo)
+    run, _attempt = ensure_batch_run(db, batch)
+    config = run_config_for_receipt(run)
+    evidence_dir = _gate_evidence_dir(repo)
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+    budget = max(1, math.ceil(math.log2(len(stacked))))
+    gates = 0
+
+    def gate_subset(
+        members: Sequence[BatchMemberRecord],
+    ) -> GateOutcome | None:
+        nonlocal gates
+        gates += 1
+        stack = stack_candidates(
+            repo,
+            base_sha=batch.base_sha,
+            members=[
+                BatchMemberRequest(
+                    lane_id=member.lane_id,
+                    run_id=member.run_id,
+                    candidate_sha=member.candidate_sha,
+                    job_id=member.job_id,
+                )
+                for member in members
+            ],
+            stack_id=f"{batch.batch_id}-bisect-{gates}",
+            created_at=datetime.fromisoformat(batch.created_at),
+        )
+        if stack.combined_sha is None:
+            return None
+        receipt, failure = _execute_stack_gate(
+            repo,
+            base_sha=batch.base_sha,
+            candidate_sha=stack.combined_sha,
+            changed_files=_changed_paths_for(repo, batch.base_sha, members),
+            config=config,
+            evidence_dir=evidence_dir,
+            label=f"gate-{run.id}-bisect-{gates}",
+            runner=runner,
+        )
+        return classify_gate_outcome(receipt, failure)
+
+    low, high = 0, len(stacked)
+    while high - low > 1 and gates < budget:
+        mid = (low + high) // 2
+        outcome = gate_subset(stacked[:mid])
+        if outcome is None:
+            return _BisectResult(
+                interaction=tuple(stacked[:high]),
+                gates_run=gates,
+                budget=budget,
+                note="a prefix could not be stacked for a bisection probe",
+            )
+        if outcome in (GateOutcome.INFRA, GateOutcome.TIMEOUT):
+            return _BisectResult(
+                gates_run=gates,
+                budget=budget,
+                infrastructure=outcome,
+                note=f"a bisection prefix gate ended {outcome.value}",
+            )
+        if outcome is GateOutcome.PASS:
+            low = mid
+        else:
+            high = mid
+    if high - low != 1:
+        return _BisectResult(
+            interaction=tuple(stacked),
+            gates_run=gates,
+            budget=budget,
+            note="the bisection gate budget was exhausted",
+        )
+    if high == 1:
+        return _BisectResult(
+            offender=stacked[0], gates_run=gates, budget=budget
+        )
+    if gates < budget:
+        outcome = gate_subset((stacked[high - 1],))
+        if outcome in (GateOutcome.INFRA, GateOutcome.TIMEOUT):
+            return _BisectResult(
+                gates_run=gates,
+                budget=budget,
+                infrastructure=outcome,
+                note=f"the single-lane probe ended {outcome.value}",
+            )
+        if outcome is GateOutcome.FAIL:
+            return _BisectResult(
+                offender=stacked[high - 1], gates_run=gates, budget=budget
+            )
+    return _BisectResult(
+        interaction=tuple(stacked[:high]),
+        gates_run=gates,
+        budget=budget,
+        note=(
+            f"prefix {high - 1} passed and the next member made it fail; "
+            "that is an interaction rather than one lane's fault"
+        ),
+    )
+
+
+def attribute_batch_gate_failure(
+    db: Any,
+    batch_id: str,
+    *,
+    runner: GateRunner | None = None,
+    attributor: StaticAttributor | None = None,
+    now: datetime | None = None,
+) -> BatchAttributionResult:
+    """Attribute one failed batch stack gate, without a real target move.
+
+    Order of evidence (design report §5):
+
+    1. ``INFRA``/``TIMEOUT`` is never attributed and never bisected.  The gate
+       already retried once; a repeated infrastructure outcome is an owner
+       question about the host.
+    2. Static attribution runs first.  Exactly one high-confidence member lane
+       with no interaction/glue/unattributed section is decisive: that member
+       is ``GATE_SUSPECT`` and no second gate runs.
+    3. Otherwise prefix bisection gates ``base+L1..Lk`` within
+       ``ceil(log2 N)`` extra gates.  A one-member minimal failing prefix (or a
+       single-lane probe that fails) is dropped; a longer prefix is reported as
+       an interaction with no drops.
+
+    A batch with no recorded gate log has no evidence to attribute: it returns
+    ``NOT_ATTRIBUTABLE`` without guessing and without running a gate.
+    """
+    ensure_merge_queue_tables(db)
+    batch = get_batch(db, batch_id)
+    if batch is None:
+        raise MergeQueueError(f"unknown batch {batch_id!r}")
+    if batch.status != BatchStatus.GATE_FAILED:
+        return BatchAttributionResult(
+            batch=batch,
+            outcome=AttributionOutcome.NOT_FAILED,
+            notes=(
+                f"batch {batch_id} is {batch.status.value.lower()}; only a "
+                "failed stack gate is attributed",
+            ),
+        )
+    combined = batch.combined_sha
+    if combined is None:
+        raise MergeQueueError(f"batch {batch_id} has no combined commit")
+    failure_event = _latest_gate_failure(db, batch_id, combined)
+    if failure_event is None:
+        return BatchAttributionResult(
+            batch=batch,
+            outcome=AttributionOutcome.NOT_ATTRIBUTABLE,
+            notes=("no failed stack-gate event is recorded for this candidate",),
+        )
+    payload = failure_event.payload
+    recorded_outcome = str(payload.get("outcome") or GateOutcome.FAIL.value)
+    if recorded_outcome in (GateOutcome.INFRA.value, GateOutcome.TIMEOUT.value):
+        return _record_infrastructure(
+            db,
+            batch,
+            outcome=GateOutcome(recorded_outcome),
+            failure=str(payload.get("failure") or recorded_outcome),
+            gates_run=int(payload.get("gates_run") or 1),
+            retried=bool(payload.get("retried")),
+            now=now,
+        )
+    stacked = _stacked_members(db, batch_id)
+    if not stacked:
+        return BatchAttributionResult(
+            batch=batch,
+            outcome=AttributionOutcome.NOT_ATTRIBUTABLE,
+            notes=("the batch has no stacked member to attribute",),
+        )
+    log_path = str(payload.get("log_path") or "")
+    if not log_path or not Path(log_path).is_file():
+        return BatchAttributionResult(
+            batch=batch,
+            outcome=AttributionOutcome.NOT_ATTRIBUTABLE,
+            notes=(
+                "no readable gate log is recorded, so nothing is attributed",
+            ),
+        )
+    static = _attribute_static(batch, stacked, Path(log_path), attributor)
+    if static.decisive is not None:
+        member = _member_by_run(stacked, static.decisive.run_id)
+        if member is not None:
+            report = (
+                f"batch {batch_id}: static attribution named {member.lane_id} "
+                f"({member.run_id}) at high confidence as the single offender "
+                f"on {combined[:12]}. No second gate ran; the lane is "
+                "GATE_SUSPECT and its repair goes to its worker."
+            )
+            return _mark_gate_suspect(
+                db,
+                batch,
+                member,
+                method="static",
+                gates_run=0,
+                budget=0,
+                report=report,
+                evidence={"static": static.raw, "static_note": static.note},
+                now=now,
+            )
+    bisect = _prefix_bisection(db, batch, stacked, runner=runner)
+    if bisect.infrastructure is not None:
+        return _record_infrastructure(
+            db,
+            batch,
+            outcome=bisect.infrastructure,
+            failure=bisect.note or "a bisection probe was not a product failure",
+            gates_run=bisect.gates_run,
+            retried=False,
+            now=now,
+        )
+    if bisect.offender is not None:
+        member = bisect.offender
+        report = (
+            f"batch {batch_id}: prefix bisection named {member.lane_id} "
+            f"({member.run_id}) as the single offender on {combined[:12]} "
+            f"after {bisect.gates_run} probe gate(s) within a budget of "
+            f"{bisect.budget}. The lane is GATE_SUSPECT and its repair goes "
+            "to its worker."
+        )
+        return _mark_gate_suspect(
+            db,
+            batch,
+            member,
+            method="bisection",
+            gates_run=bisect.gates_run,
+            budget=bisect.budget,
+            report=report,
+            evidence={"static": static.raw, "static_note": static.note},
+            now=now,
+        )
+    return _record_interaction(
+        db,
+        batch,
+        bisect.interaction or tuple(stacked),
+        gates_run=bisect.gates_run,
+        budget=bisect.budget,
+        note=bisect.note,
+        now=now,
     )
 
 
@@ -2226,6 +2892,7 @@ def accept_batch(
     *,
     gate_timeout: float | None = None,
     runner: GateRunner | None = None,
+    attributor: StaticAttributor | None = None,
     now: datetime | None = None,
 ) -> BatchAcceptResult:
     """Gate and accept a stacked batch as one owner action.
@@ -2279,6 +2946,17 @@ def accept_batch(
         raise MergeQueueError(
             f"batch {batch_id} is not stacked; run `orch batch stack` first"
         )
+    suspected = [
+        member
+        for member in batch_members(db, batch_id)
+        if member.status is MemberStatus.GATE_SUSPECT
+    ]
+    if suspected:
+        names = ", ".join(member.run_id for member in suspected)
+        raise MergeQueueError(
+            f"batch {batch_id} has GATE_SUSPECT member(s) {names}; repair them "
+            "and create a new batch from the repaired and remaining lanes"
+        )
     repo = Path(batch.target_repo)
     run, _attempt = ensure_batch_run(db, batch)
     batch = get_batch(db, batch_id)
@@ -2304,12 +2982,49 @@ def accept_batch(
         )
     gate = gate_batch(db, batch_id, runner=runner, now=now)
     if not gate.passed:
+        try:
+            attribution = attribute_batch_gate_failure(
+                db, batch_id, runner=runner, attributor=attributor, now=now
+            )
+        except Exception as exc:  # noqa: BLE001 - never hide the gate failure
+            return BatchAcceptResult(
+                batch=get_batch(db, batch_id) or gate.batch,
+                accepted=False,
+                receipt_digest=gate.receipt_digest,
+                error=(
+                    f"{gate.failure or 'the stack gate did not pass'}; "
+                    f"failure attribution could not run: {exc}"
+                ),
+                members=batch_members(db, batch_id),
+            )
+        error = gate.failure or "the stack gate did not pass"
+        if attribution.outcome is AttributionOutcome.ATTRIBUTED:
+            dropped = ", ".join(attribution.dropped_run_ids)
+            error += (
+                f"; attribution dropped {dropped} as GATE_SUSPECT "
+                f"({attribution.method}); repair that lane and create a new "
+                "batch to land the rest"
+            )
+        elif attribution.outcome is AttributionOutcome.INTERACTION:
+            named = ", ".join(attribution.named_run_ids)
+            error += (
+                f"; attribution could not name one lane (inspect {named}); "
+                "no member was dropped"
+            )
+        elif attribution.outcome is AttributionOutcome.INFRASTRUCTURE:
+            error += (
+                "; the gate outcome was infrastructure/timeout after one retry "
+                "and is not attributed to any lane"
+            )
+        elif attribution.outcome is AttributionOutcome.NOT_ATTRIBUTABLE:
+            error += "; there was no gate evidence to attribute"
         return BatchAcceptResult(
-            batch=gate.batch,
+            batch=attribution.batch,
             accepted=False,
             receipt_digest=gate.receipt_digest,
-            error=gate.failure or "the stack gate did not pass",
+            error=error,
             members=batch_members(db, batch_id),
+            attribution=attribution,
         )
     batch = _update_batch(db, batch_id, status=BatchStatus.LANDING, now=now)
     _record_event(

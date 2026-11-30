@@ -334,3 +334,84 @@ def test_glue_empty_matches_no_glue(tmp_path: Path) -> None:
     without = a.attribute([node], lanes, {})
     with_glue = a.attribute([node], {**lanes, "GLUE": glue}, {})
     assert with_glue == without
+
+
+def test_markdown_sections_require_one_high_confidence_lane() -> None:
+    """Closest: ``test_single_signal_and_ruff_location``.
+
+    That test checks the script's own bucket text.  This checks the engine-side
+    reader of that text: a batch drop needs exactly one high-confidence member
+    lane, while a low-confidence lane, an interaction, or GLUE is not decisive.
+    """
+    from saberops.failure_attribution import (
+        AttributionLane,
+        parse_attribution_markdown,
+    )
+
+    lanes = [
+        AttributionLane("L1", "run_1", "a" * 40),
+        AttributionLane("L2", "run_2", "b" * 40),
+    ]
+    assert parse_attribution_markdown("", lanes).decisive is None
+    decisive = parse_attribution_markdown(
+        "## L2 (high confidence)\n\n- `tests/test_b.py::test_b` — boom; selects\n",
+        lanes,
+    )
+    assert decisive.decisive == lanes[1]
+    low = parse_attribution_markdown(
+        "## L2 (low confidence)\n\n- `tests/test_b.py::test_b` — boom\n", lanes
+    )
+    assert low.decisive is None and low.low_confidence is True
+    interaction = parse_attribution_markdown(
+        "## interaction\n\n- `tests/test_b.py::test_b` — boom; L1: selects\n",
+        lanes,
+    )
+    assert interaction.decisive is None and interaction.interaction is True
+    glue = parse_attribution_markdown(
+        "## GLUE (high confidence)\n\n- `tests/test_b.py::test_b` — boom\n", lanes
+    )
+    assert glue.decisive is None and glue.glue is True
+    two_lanes = parse_attribution_markdown(
+        "## L1 (high confidence)\n\n- a\n\n## L2 (high confidence)\n\n- b\n", lanes
+    )
+    assert two_lanes.decisive is None
+
+
+def test_static_attribution_reads_failed_nodes_and_fails_soft(
+    tmp_path: Path,
+) -> None:
+    """Closest: ``test_branches_and_attribution``.
+
+    That test executes the script against real branches.  This covers the
+    engine seam that feeds it: failed-node extraction from a gate log and a
+    missing script failing soft instead of inventing a lane.
+    """
+    from saberops.failure_attribution import (
+        AttributionLane,
+        failures_from_gate_log,
+        static_attribution,
+    )
+
+    log = tmp_path / "gate.log"
+    log.write_text(
+        "FAILED tests/test_a.py::test_a - AssertionError: boom\n"
+        "ERROR tests/test_b.py::test_b\n"
+        "FAILED tests/test_a.py::test_a - AssertionError: boom\n",
+        encoding="utf-8",
+    )
+    assert failures_from_gate_log(log.read_text()) == (
+        "tests/test_a.py::test_a",
+        "tests/test_b.py::test_b",
+    )
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    result = static_attribution(
+        repo=repo,
+        base_sha="a" * 40,
+        head_sha="b" * 40,
+        gate_log=log,
+        lanes=[AttributionLane("L1", "run_1", "c" * 40)],
+    )
+    assert result.decisive is None
+    assert result.invoked is False
+    assert result.note is not None and "missing" in result.note
