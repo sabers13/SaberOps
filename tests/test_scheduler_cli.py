@@ -10,9 +10,13 @@ Verifies:
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
+from process_guard import TOKEN_ENV, outliving_scheduler_processes
 
 from saberops.capacity.loop import acquire_lease
 from saberops.capacity.store import ensure_tables as ensure_capacity_tables
@@ -225,3 +229,30 @@ def test_scheduler_start_returns_and_reports_an_already_running_helper(
     from saberops.capacity.loop import stop_scheduler
 
     stop_scheduler(db)
+
+
+def test_process_guard_finds_a_scheduler_child_that_outlives_its_test(
+    isolated_env: Path,
+) -> None:
+    """Closest: ``test_scheduler_start_returns_and_reports_an_already_running_helper``.
+
+    The guard is the fixture that fails the owning test when a detached
+    scheduler survives it; a decoy argv proves it without a real scheduler.
+    """
+    token = "guard-self-test"
+    decoy = (
+        f"{sys.executable} -m saberops.cli scheduler run --db "
+        f"{isolated_env / 'owner.db'}"
+    )
+    proc = subprocess.Popen(
+        ["bash", "-c", 'exec -a "$0" sleep 30', decoy],
+        env={**os.environ, TOKEN_ENV: token},
+        start_new_session=True,
+    )
+    try:
+        leaked = outliving_scheduler_processes(token, isolated_env)
+        assert leaked and f"pid {proc.pid}:" in leaked[0], leaked
+        assert outliving_scheduler_processes("another-test", isolated_env / "elsewhere") == []
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)

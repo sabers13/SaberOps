@@ -16,10 +16,12 @@ from __future__ import annotations
 
 import os
 import sys
+import uuid
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
+from process_guard import TOKEN_ENV, outliving_scheduler_processes
 
 from saberops import routing_config
 
@@ -130,6 +132,28 @@ def _v040_routing_default(
     # and the checks directly with fake versions.
     monkeypatch.setenv("SABEROPS_VENDOR_CHECKS", "0")
     yield
+
+
+@pytest.fixture(autouse=True)
+def _no_scheduler_outlives_the_test(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[None]:
+    """A detached scheduler must be stopped by the test that started it.
+
+    ``stop_scheduler`` is keyed by database path: a teardown that recomputes the
+    default store can miss the one the test started, leaving a scheduler that
+    ticks the test's store and writes its transcript during later tests.  The
+    per-test token is inherited by every child this test starts, so a survivor
+    is attributable even after its parent has gone.
+    """
+    token = f"{os.getpid()}:{uuid.uuid4().hex}"
+    monkeypatch.setenv(TOKEN_ENV, token)
+    yield
+    leaked = outliving_scheduler_processes(token, tmp_path)
+    assert not leaked, (
+        "a scheduler outlived this test; stop the store's own scheduler: "
+        + "; ".join(leaked)
+    )
 
 
 @pytest.fixture()

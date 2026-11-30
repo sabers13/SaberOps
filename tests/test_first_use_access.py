@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -13,6 +14,7 @@ from typing import Any
 
 import pytest
 
+from saberops.db import Database
 from saberops.model_access import (
     ReadinessService,
     ReadinessStore,
@@ -255,24 +257,30 @@ def _with_answer(command: str) -> str:
     )
 
 
-def _start_scheduler(command: str) -> None:
-    """Run the walkthrough's scheduler step: it must return, not block."""
+def _start_scheduler(command: str) -> Database:
+    """Run the walkthrough's scheduler step and return the store it ran for.
+
+    The scheduler is detached and stopped by database path, so the teardown
+    must reuse this exact store; recomputing the default there can resolve a
+    different one and leave this scheduler ticking the test's transcripts.
+    """
     words = shlex.split(command)
     assert words.pop(0) == "orch"
     from saberops.cli import main
 
+    db = Database()
     assert main(words) == 0, command
+    return db
 
 
-def _stop_scheduler() -> None:
-    """Stop the detached scheduler this test process started."""
+def _stop_scheduler(db: Database | None) -> None:
+    """Stop the scheduler started for ``db``; cleanup never fails the test."""
+    if db is None:
+        return
     from saberops.capacity.loop import stop_scheduler
-    from saberops.db import Database
 
-    try:
-        stop_scheduler(Database())
-    except Exception:  # noqa: BLE001 - cleanup never fails the test
-        pass
+    with contextlib.suppress(Exception):
+        stop_scheduler(db)
 
 
 # --------------------------------------------------------------------------- #
@@ -416,6 +424,7 @@ def test_scripted_conversation_reaches_a_green_preflight(
 
     repo, _ = _fresh_store(monkeypatch, tmp_path)
     owner_steps: list[str] = []
+    scheduler_db: Database | None = None
     try:
         for _ in range(40):
             walk = build_walkthrough(repo)
@@ -424,7 +433,7 @@ def test_scripted_conversation_reaches_a_green_preflight(
                 break
             assert step.command, step.key
             if step.key == "scheduler":
-                _start_scheduler(step.command)
+                scheduler_db = _start_scheduler(step.command)
                 deadline = time.monotonic() + 15
                 while time.monotonic() < deadline:
                     if not [f for f in collect_preflight(repo) if f.severity == "FAIL"]:
@@ -449,7 +458,7 @@ def test_scripted_conversation_reaches_a_green_preflight(
         text = render_text(final)
         assert "Setup is done" in text and SAMPLE_FIRST_JOB["goal"] in text
     finally:
-        _stop_scheduler()
+        _stop_scheduler(scheduler_db)
 
 
 # --------------------------------------------------------------------------- #
@@ -572,6 +581,7 @@ def test_first_job_from_the_walkthrough_reaches_owner_accept(
 
     # Finish setup by following the walkthrough's own steps, exactly as the
     # conversation would: answer steps take the owner's value, agent steps run.
+    scheduler_db: Database | None = None
     try:
         for _ in range(20):
             walk = build_walkthrough(rig.repo)
@@ -580,7 +590,7 @@ def test_first_job_from_the_walkthrough_reaches_owner_accept(
                 break
             assert step.command, step.key
             if step.key == "scheduler":
-                _start_scheduler(step.command)
+                scheduler_db = _start_scheduler(step.command)
                 deadline = time.monotonic() + 15
                 while time.monotonic() < deadline:
                     if not [f for f in collect_preflight(rig.repo) if f.severity == "FAIL"]:
@@ -626,7 +636,7 @@ def test_first_job_from_the_walkthrough_reaches_owner_accept(
         assert main(["accept", run.id]) == 0
         assert build_walkthrough(rig.repo).needed is False
     finally:
-        _stop_scheduler()
+        _stop_scheduler(scheduler_db)
 
 
 def test_turn_on_never_asks_the_agent_to_run_a_shell_command(tmp_path: Path) -> None:

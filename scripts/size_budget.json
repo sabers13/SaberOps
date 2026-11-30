@@ -1,5 +1,5 @@
 {
-  "logic_lines": 194533,
-  "suppression_comments": 401,
-  "reason": "R5 batch gate failure attribution and R6 plan-driven batch formation with review-value measurement (static attribution, bounded prefix bisection, scheduler formation hook, plan projection, block-rate report and their tests)"
+  "logic_lines": 194606,
+  "suppression_comments": 400,
+  "reason": "H76: stop the walkthrough scheduler by the store it started and fail any detached scheduler that outlives its test"
 }
