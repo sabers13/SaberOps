@@ -1429,6 +1429,7 @@ def run_process(
             completed = subprocess.run(
                 args,
                 input=input_text,
+                stdin=None if input_text is not None else subprocess.DEVNULL,
                 cwd=resolved_cwd,
                 env=resolved_env,
                 capture_output=True,
@@ -1492,7 +1493,9 @@ def run_process(
             args,
             cwd=resolved_cwd,
             env=resolved_env,
-            stdin=subprocess.PIPE if input_text is not None else None,
+            # Never inherit stdin: inside ``orch mcp serve`` it is the client's
+            # JSON-RPC stream, and codex exec reads piped stdin to EOF (H77).
+            stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,

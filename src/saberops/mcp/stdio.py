@@ -98,8 +98,9 @@ def serve_stdio(
     Reading happens on its own thread, so a client can cancel one slow request
     (``notifications/cancelled``) while its handler still waits and every other
     message keeps its place in the queue.  A cancelled request is abandoned, not
-    answered: MCP forbids a reply after the client gave up, and an unexpected
-    reply is what made Antigravity close the whole session (H66/N18).  Ending a
+    answered: MCP forbids a reply after the client gave up (H66/N18).  What
+    closed Antigravity's session was a ``"id": null`` parse error for a line a
+    vendor child had partly read from this stdin (H77).  Ending a
     request never ends the server; only the input stream ending does.
     """
     source: Iterable[str] = sys.stdin if stdin is None else stdin

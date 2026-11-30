@@ -629,6 +629,8 @@ class StdioServer:
     ) -> None:
         self.rig = rig
         self._next_id = 0
+        #: Every raw line sent (``>``) and received (``<``), in order.
+        self.transcript: list[str] = []
         process = subprocess.Popen(
             [
                 sys.executable,
@@ -674,7 +676,9 @@ class StdioServer:
 
     def _send(self, message: dict[str, Any]) -> None:
         assert self.process.stdin is not None
-        self.process.stdin.write(json.dumps(message) + "\n")
+        line = json.dumps(message)
+        self.transcript.append("> " + line)
+        self.process.stdin.write(line + "\n")
         self.process.stdin.flush()
 
     def request(
@@ -684,6 +688,8 @@ class StdioServer:
         self._send({"jsonrpc": "2.0", "id": self._next_id, "method": method, "params": params})
         assert self.process.stdout is not None
         line = _readline(self.process.stdout, timeout)
+        if line:
+            self.transcript.append("< " + line.rstrip("\n"))
         assert line, (
             f"server sent no {method} response within {timeout}s: "
             f"rc={self.process.poll()} stderr={self._stderr_tail()}"
@@ -715,6 +721,7 @@ class StdioServer:
         line = _readline(self.process.stdout, timeout)
         if not line:
             return None
+        self.transcript.append("< " + line.rstrip("\n"))
         return cast(dict[str, Any], json.loads(line))
 
     def _stderr_tail(self) -> str:
@@ -912,9 +919,9 @@ def test_n18_a_client_that_gives_up_mid_wait_keeps_the_session(
     drives the same long advisor fetch through the same stdio server, but its
     client always waits for the answer.  It cannot be extended because this
     failure needs a client that stops waiting mid-call (Antigravity cancels at
-    180 s) and then keeps using the connection: the late reply to an abandoned
-    request is what Antigravity reported as ``invalid request``, closed the
-    transport over, and the resulting process exit released the planning lease.
+    180 s) and then keeps using the connection; MCP forbids a late reply to an
+    abandoned request.  (The ``invalid request`` close itself was H77's null-id
+    parse error, see ``test_h77_advisor_polls_keep_the_client_stream_intact``.)
     """
     rig.set_worker_mode("commit", report_text=ADVICE, advisor_delay_seconds=8)
     set_advisor_route(rig.repo, provider="codex", model=ADVISOR_MODEL, call_budget=3)
@@ -1040,3 +1047,86 @@ def test_h62_an_unrenderable_response_never_ends_the_server() -> None:
     assert "JSON-serializable" in replies[0]["error"]["message"]
     assert replies[1]["error"]["code"] == -32603
     assert replies[2]["result"] == {"ok": True}
+
+
+def _go_sdk_rejection(line: str) -> str | None:
+    """Why the Go MCP SDK's stdio reader would end the session on this line.
+
+    Mirrors ``ioConn.Read`` + ``jsonrpc2.DecodeMessage`` (modelcontextprotocol
+    /go-sdk), the client Antigravity embeds: a response without a valid id is
+    ``ErrInvalidRequest``, the read loop stops and the connection closes.
+    """
+    try:
+        message = json.loads(line)
+    except ValueError:
+        return "not JSON"
+    if not isinstance(message, dict):
+        return "not a JSON-RPC object (a batch is refused from 2025-06-18)"
+    if message.get("jsonrpc") != "2.0":
+        return "invalid message version tag"
+    if "method" in message:
+        return None if isinstance(message["method"], str) else "method is not a string"
+    request_id = message.get("id")
+    if isinstance(request_id, bool) or not isinstance(request_id, (str, int)):
+        return "response without a valid id: invalid request"
+    if ("result" in message) == ("error" in message):
+        return "response needs exactly one of result and error"
+    return None
+
+
+@pytest.mark.packaged_routing_default
+def test_h77_advisor_polls_keep_the_client_stream_intact(
+    rig: RigEnvironment, tmp_path: Path
+) -> None:
+    """H77: Antigravity's advisor poll sequence, every server line held to the Go SDK.
+
+    Closest covered case: ``test_n18_a_client_that_gives_up_mid_wait_keeps_the_session``
+    drives the same advisor fetch over the same stdio server, but it exercises a
+    cancelled fetch and parses replies leniently.  It cannot be extended because
+    this failure needs consecutive completed polls (60/120/120/10 s, scaled) with
+    the advisor's vendor CLI alive the whole time and a strict check of every
+    line: a vendor child that inherited the server's stdin read the client's
+    next request, and the server's ``"id": null`` parse error closed the session.
+    """
+    prompts = tmp_path / "h77-prompts.log"
+    rig.set_worker_mode(
+        "commit", report_text=ADVICE, advisor_delay_seconds=20, prompt_log=prompts
+    )
+    set_advisor_route(rig.repo, provider="codex", model=ADVISOR_MODEL, call_budget=3)
+    job_id, run_id = _run_job(rig, goal="Poll a slow advisor like Antigravity")
+
+    server = StdioServer(rig)
+    transcript_path = tmp_path / "h77-transcript.log"
+
+    def poll(arguments: dict[str, Any], wait: float) -> dict[str, Any]:
+        sent = server.send_request(
+            "tools/call",
+            {"name": "ask_advisor", "arguments": {**arguments, "wait_seconds": wait}},
+        )
+        assert server.process.stdout is not None
+        line = _readline(server.process.stdout, wait + 10.0)
+        if line:
+            server.transcript.append("< " + line.rstrip("\n"))
+        transcript_path.write_text("\n".join(server.transcript) + "\n", encoding="utf-8")
+        rejection = _go_sdk_rejection(line) if line else "no response"
+        assert rejection is None, (rejection, server.transcript[-4:])
+        reply = cast(dict[str, Any], json.loads(line))
+        assert reply["id"] == sent, (sent, reply)
+        return _structured(reply)
+
+    try:
+        started = poll({"job_id": job_id, "question": QUESTION}, 3)
+        assert started["status"] == "started", started
+        call = {"job_id": job_id, "call_id": started["call_id"]}
+        for wait in (6, 6, 0.5):
+            assert poll(call, wait)["status"] == "running"
+        answered = poll(call, 20)
+        assert answered["status"] == "answered", answered
+        assert answered["advice"] == ADVICE
+        assert server.alive()
+        assert server.read_response(timeout=1.0) is None  # no late or stray line
+        assert len(rig.db().get_events_by_type(run_id, ADVISOR_CALL_EVENT)) == 1
+    finally:
+        server.close()
+        # The vendor CLI never saw a byte of the planner's stream.
+        assert "jsonrpc" not in prompts.read_text(encoding="utf-8")

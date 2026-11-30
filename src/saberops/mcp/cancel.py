@@ -3,8 +3,8 @@
 MCP lets a client abandon a request with ``notifications/cancelled`` and tells
 the receiver to stop processing it and to send no response.  Antigravity does
 exactly that when one ``tools/call`` outlives its 180 s cap: the request is
-gone, and a reply for its id afterwards is what it reports as ``invalid
-request`` and then closes the transport over (H66/N18).
+gone, and MCP forbids a reply for its id afterwards (H66/N18).  (Antigravity's
+``invalid request`` close was a null-id parse error, not a late reply: H77.)
 
 The stdio transport therefore reads messages on its own thread, so a
 cancellation is observed while a slow handler is still waiting.  The handler

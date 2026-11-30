@@ -279,6 +279,16 @@ def _reviewer_prompt_log_append(prompt: str) -> None:
         pass
 
 
+def _read_stdin_to_end() -> str:
+    """Read fd 0 to EOF the way Rust's ``read_to_end`` does: a 32-byte probe first."""
+    chunks: list[bytes] = []
+    size = 32
+    while chunk := os.read(0, size):
+        chunks.append(chunk)
+        size = 8192
+    return b"".join(chunks).decode("utf-8", "replace")
+
+
 def _codex_prompt_arg(args: list[str]) -> str:
     """Return the positional prompt Codex was given (``""`` when it is stdin)."""
     flag_values = {"--model", "--cd", "--sandbox", "--image", "-c", "--config"}
@@ -628,6 +638,12 @@ def _handle_codex(
         prompt_text = sys.stdin.read()
     else:
         prompt_text = _codex_prompt_arg(args)
+        # Real ``codex exec`` (0.172, StdinPromptBehavior::OptionalAppend) also
+        # reads piped stdin to EOF beside a positional prompt and appends it.
+        if sys.stdin is not None and not sys.stdin.isatty():
+            appended = _read_stdin_to_end()
+            if appended.strip():
+                prompt_text = f"{prompt_text}\n\n<stdin>\n{appended}</stdin>"
     _prompt_log_append("codex", prompt_text)
     _wait_for_control_file()
     switched = _run_failure_switch(
