@@ -179,6 +179,52 @@ class LaneState:
 
 
 @dataclass(frozen=True)
+class BatchState:
+    """One batch record shown in the plan projection.
+
+    The batch is not a lane, so its status stays a batch status; the label is
+    the owner-facing wording the design report fixed for ``STATE.md``.
+    """
+
+    batch_id: str
+    plan_id: str | None
+    lanes: tuple[str, ...]
+    status: str
+    combined_sha: str | None = None
+
+    _LABELS = {
+        "QUEUED": "queued",
+        "STACKING": "stacking",
+        "STACKED": "stacked, awaiting owner",
+        "REVIEWING": "reviewing",
+        "GATING": "gating",
+        "PASSED": "gated, awaiting owner",
+        "GATE_FAILED": "gate failed",
+        "LANDING": "landing",
+        "LANDED": "landed",
+        "BLOCKED": "blocked on an owner question",
+    }
+
+    @property
+    def label(self) -> str:
+        return self._LABELS.get(self.status, self.status.lower())
+
+    @property
+    def awaiting_owner(self) -> bool:
+        return self.status in {"STACKED", "PASSED"}
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "batch_id": self.batch_id,
+            "plan_id": self.plan_id,
+            "lanes": list(self.lanes),
+            "status": self.status,
+            "combined_sha": self.combined_sha,
+            "label": self.label,
+        }
+
+
+@dataclass(frozen=True)
 class PlanState:
     """The whole ledger: plan identity, lanes and the owner-facing summary."""
 
@@ -201,6 +247,8 @@ class PlanState:
     #: Why the effective permission currently refuses automatic starts, when
     #: it does.  ``None`` means a ready lane may start on the next tick.
     advance_refusal: str | None = None
+    #: This plan's batch records, newest first (one queue per project).
+    batches: tuple[BatchState, ...] = ()
 
     def lane(self, lane_id: str) -> LaneState | None:
         for lane in self.lanes:
@@ -227,6 +275,7 @@ class PlanState:
             "landing": list(self.landing),
             "next_action": self.next_action,
             "advance_refusal": self.advance_refusal,
+            "batches": [batch.to_dict() for batch in self.batches],
         }
 
 
@@ -444,10 +493,28 @@ def _next_action(
     plan: PlanRecord,
     *,
     advance_refusal: str | None = None,
+    batches: tuple[BatchState, ...] = (),
 ) -> str:
     """One deterministic owner-facing sentence, derived only from the rows."""
     if plan.status != "ACTIVE":
         return f"Plan {plan.plan_id} is {plan.status.lower()}; nothing is dispatched."
+
+    batch = next((item for item in batches if item.awaiting_owner), None)
+    if batch is not None:
+        names = ", ".join(batch.lanes)
+        verb = "gate once and land" if batch.status == "STACKED" else "land"
+        return (
+            f"Accept batch {batch.batch_id} ({names}) and {verb} the whole set: "
+            f"`orch batch accept {batch.batch_id}`."
+        )
+    blocked_batch = next(
+        (item for item in batches if item.status == "BLOCKED"), None
+    )
+    if blocked_batch is not None:
+        return (
+            f"Batch {blocked_batch.batch_id} is blocked on an owner question; "
+            f"inspect it with `orch batch show {blocked_batch.batch_id}`."
+        )
 
     ordered = _in_landing_order(list(lanes))
 
@@ -539,6 +606,47 @@ def _next_action(
     return "Nothing to accept; every lane is accepted, done or removed."
 
 
+def _plan_batches(db: Any, plan: PlanRecord) -> tuple[BatchState, ...]:
+    """This plan's batch records, newest first, from the owner database only.
+
+    Read-only and fail-soft: a missing or unreadable queue table renders no
+    batch line instead of failing the whole plan projection.  Abandoned and
+    undone batches are history, not a queue entry.
+    """
+    try:
+        from saberops.merge_queue import batch_members, list_batches
+
+        records = list_batches(db, project_id=plan.project_id, limit=50)
+    except Exception:  # a projection never guesses a batch
+        return ()
+    batches: list[BatchState] = []
+    for record in records:
+        if record.plan_id != plan.plan_id:
+            continue
+        if record.status.value in {"ABANDONED", "UNDONE"}:
+            continue
+        try:
+            members = batch_members(db, record.batch_id)
+        except Exception:  # pragma: no cover - the record exists, members exist
+            continue
+        batches.append(
+            BatchState(
+                batch_id=record.batch_id,
+                plan_id=record.plan_id,
+                lanes=tuple(
+                    member.lane_id
+                    for member in members
+                    if member.status.value != "CANCELLED"
+                ),
+                status=record.status.value,
+                combined_sha=record.combined_sha,
+            )
+        )
+        if len(batches) >= 5:
+            break
+    return tuple(batches)
+
+
 def project_plan_state(
     db: Any,
     plan: PlanRecord,
@@ -575,6 +683,7 @@ def project_plan_state(
     )
     generated = (now or datetime.now(UTC)).astimezone(UTC).isoformat()
     advance_refusal = _advance_refusal(plan, db)
+    batches = _plan_batches(db, plan)
     base = PlanState(
         plan_id=plan.plan_id,
         project_id=plan.project_id,
@@ -592,9 +701,13 @@ def project_plan_state(
         held=held,
         landing=landing,
         next_action=_next_action(
-            tuple(lanes), plan, advance_refusal=advance_refusal
+            tuple(lanes),
+            plan,
+            advance_refusal=advance_refusal,
+            batches=batches,
         ),
         advance_refusal=advance_refusal,
+        batches=batches,
     )
     return replace(base, digest=_projection_digest(base))
 
@@ -771,6 +884,20 @@ def render_plan_state_markdown(state: PlanState) -> str:
             else:
                 commit = f" at {lane.commit[:12]}" if lane.commit else ""
                 lines.append(f"{index}. {lane.lane_id} - candidate ready for accept{commit}")
+
+    if state.batches:
+        lines.extend(["", "## Batches (one queue per project)"])
+        for batch in state.batches:
+            line = (
+                f"- batch {batch.batch_id} ({','.join(batch.lanes)}) - "
+                f"{batch.label}"
+            )
+            if batch.awaiting_owner:
+                line += (
+                    f"; `orch batch accept {batch.batch_id}` gates once and "
+                    "lands the whole set"
+                )
+            lines.append(line)
 
     lines.extend(["", "## Next owner action", state.next_action, ""])
     return "\n".join(lines)

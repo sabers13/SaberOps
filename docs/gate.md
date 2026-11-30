@@ -12,8 +12,12 @@ a clean pytest skip, not a selector failure. Deleted test files and stale map
 node IDs are omitted. Zero targets skips pytest, while lint and types still run.
 This evidence makes a lane provisional; it does not certify integration.
 
-Integration is a deterministic engine step: it merges all lanes and runs **one** `bash scripts/gate-full.sh
-[--result-dir DIR]`. The full gate holds a shared slot during lint, types, the
+Integration in the owner's manual workflow is one deterministic step: the
+integration checkout merges the lanes and runs **one** `bash scripts/gate-full.sh
+[--result-dir DIR]`. The engine's reviewed-lane batch path (`orch batch accept`,
+ADR-0127) is the automated equivalent: it stacks the reviewed candidates into
+one combined commit and runs one stack gate through the same runner. Neither
+path pushes. The full gate holds a shared slot during lint, types, the
 pytest pass, reruns and cleanup. There is **one** pytest pass: the whole suite
 runs in parallel with bounded xdist worksteal (`SABEROPS_GATE_WORKERS`, default
 derived from live RAM as `max(1, min(cores, MemAvailable // 0.6 GiB))`, D-0076);

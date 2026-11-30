@@ -103,8 +103,11 @@ if TYPE_CHECKING:
 __all__ = [
     "DEFAULT_REVIEW_SESSION_MAX_LANES",
     "MAX_SESSION_LANES",
+    "MEASURED_SESSION_CAP",
+    "MIN_REVIEW_VALUE_SAMPLE",
     "REVIEW_SESSION_FILENAME",
     "REVIEW_SESSION_MAX_LANES_ENV",
+    "REVIEW_VALUE_MARGIN",
     "SESSION_DIFF_BUDGET_BYTES",
     "SESSION_LANE_DIFF_BUDGET_BYTES",
     "SESSION_LANE_MAX_CHANGED_LINES",
@@ -114,6 +117,7 @@ __all__ = [
     "MemberVerdict",
     "ReviewSessionEngine",
     "ReviewSessionError",
+    "ReviewValueReport",
     "SessionLane",
     "SessionMember",
     "SessionOutcome",
@@ -122,6 +126,7 @@ __all__ = [
     "SessionVerdict",
     "SoloLane",
     "build_session_tree",
+    "effective_session_cap",
     "lane_size",
     "load_review_session_max_lanes",
     "parse_session_output",
@@ -131,6 +136,7 @@ __all__ = [
     "render_session_prompt",
     "review_session_max_lanes",
     "review_session_settings_path",
+    "review_value_report",
     "session_review_for",
     "set_review_session_max_lanes",
 ]
@@ -265,6 +271,185 @@ def review_session_max_lanes(explicit: int | None = None) -> int:
             ) from exc
         return _validated_max_lanes(value, REVIEW_SESSION_MAX_LANES_ENV)
     return load_review_session_max_lanes()
+
+
+# ---------------------------------------------------------------------------
+# Review value: grouped block rate against the measured solo baseline
+# ---------------------------------------------------------------------------
+
+#: The grouped per-lane block rate may lag the solo baseline by at most this
+#: much before the session cap drops (design report §6, owner decision 5).
+REVIEW_VALUE_MARGIN: Final[float] = 0.10
+#: Substantive reviews needed on each side before a comparison is trusted.
+MIN_REVIEW_VALUE_SAMPLE: Final[int] = 10
+#: The rolled-back cap when grouped review is measurably skimming.
+MEASURED_SESSION_CAP: Final[int] = 3
+
+_SUBSTANTIVE_VERDICTS = frozenset(
+    {"PASS", "PASS_WITH_BACKLOG", "BLOCK", "FINAL_BLOCK"}
+)
+_BLOCKING_VERDICTS = frozenset({"BLOCK", "FINAL_BLOCK"})
+
+
+@dataclass(frozen=True)
+class ReviewValueReport:
+    """Grouped per-lane block rate beside the measured solo baseline.
+
+    Only substantive verdicts are sampled: an execution failure or an
+    unavailable reviewer is not evidence about attention one way or the other.
+    A comparison needs :data:`MIN_REVIEW_VALUE_SAMPLE` reviews on each side;
+    until then the session cap is left alone rather than guessed down.
+    """
+
+    solo_reviews: int
+    solo_blocks: int
+    session_reviews: int
+    session_blocks: int
+    margin: float = REVIEW_VALUE_MARGIN
+    minimum_sample: int = MIN_REVIEW_VALUE_SAMPLE
+
+    @property
+    def solo_block_rate(self) -> float:
+        return self.solo_blocks / self.solo_reviews if self.solo_reviews else 0.0
+
+    @property
+    def session_block_rate(self) -> float:
+        return (
+            self.session_blocks / self.session_reviews
+            if self.session_reviews
+            else 0.0
+        )
+
+    @property
+    def sample_sufficient(self) -> bool:
+        return (
+            self.solo_reviews >= self.minimum_sample
+            and self.session_reviews >= self.minimum_sample
+        )
+
+    @property
+    def within_margin(self) -> bool:
+        """True when grouping has not measurably lowered the block rate."""
+        if not self.sample_sufficient:
+            return True
+        return self.session_block_rate >= self.solo_block_rate - self.margin
+
+    @property
+    def recommended_max_lanes(self) -> int:
+        return MAX_SESSION_LANES if self.within_margin else MEASURED_SESSION_CAP
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "solo_reviews": self.solo_reviews,
+            "solo_blocks": self.solo_blocks,
+            "solo_block_rate": round(self.solo_block_rate, 4),
+            "session_reviews": self.session_reviews,
+            "session_blocks": self.session_blocks,
+            "session_block_rate": round(self.session_block_rate, 4),
+            "block_rate_delta": round(
+                self.session_block_rate - self.solo_block_rate, 4
+            ),
+            "margin": self.margin,
+            "minimum_sample": self.minimum_sample,
+            "sample_sufficient": self.sample_sufficient,
+            "within_margin": self.within_margin,
+            "recommended_max_lanes": self.recommended_max_lanes,
+        }
+
+    def render(self) -> str:
+        if not self.sample_sufficient:
+            state = (
+                f"not enough samples yet ({self.solo_reviews} solo, "
+                f"{self.session_reviews} grouped; need {self.minimum_sample} each)"
+            )
+        elif self.within_margin:
+            state = (
+                "within margin: grouped review has not measurably lowered the "
+                "block rate"
+            )
+        else:
+            state = (
+                f"below the solo baseline by more than {self.margin:.0%}: "
+                f"session cap drops to {MEASURED_SESSION_CAP}"
+            )
+        return (
+            f"solo block rate {self.solo_block_rate:.1%} "
+            f"({self.solo_blocks}/{self.solo_reviews}); grouped block rate "
+            f"{self.session_block_rate:.1%} "
+            f"({self.session_blocks}/{self.session_reviews}); {state}"
+        )
+
+
+def review_value_report(
+    db: Any,
+    *,
+    margin: float = REVIEW_VALUE_MARGIN,
+    minimum_sample: int = MIN_REVIEW_VALUE_SAMPLE,
+) -> ReviewValueReport:
+    """Compare grouped per-lane block rates with the solo baseline in this store.
+
+    A review counts as grouped when its ``review_session_verdict`` event names
+    it; a derived batch verdict is a conjunction, not an independent sample, so
+    it is never counted.  Read-only and deterministic.
+    """
+    try:
+        with db._get_connection() as conn:
+            event_rows = conn.execute(
+                "SELECT payload_json FROM events WHERE event_type = ?",
+                (SESSION_VERDICT_EVENT,),
+            ).fetchall()
+            review_rows = conn.execute(
+                "SELECT id, verdict, provider FROM reviews"
+            ).fetchall()
+    except Exception as exc:  # a report that cannot read is not a zero
+        raise ReviewSessionError(f"review value report cannot read the store: {exc}") from exc
+    session_verdicts: dict[str, str] = {}
+    for row in event_rows:
+        try:
+            payload = json.loads(str(row["payload_json"] or "{}"))
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        review_id = payload.get("review_id")
+        verdict = payload.get("verdict")
+        if not isinstance(review_id, str) or not review_id:
+            continue
+        if isinstance(verdict, str) and verdict in _SUBSTANTIVE_VERDICTS:
+            session_verdicts[review_id] = verdict
+    solo: list[str] = []
+    for row in review_rows:
+        review_id = str(row["id"])
+        if review_id in session_verdicts:
+            continue
+        if str(row["provider"]) == "batch":
+            continue
+        verdict = str(row["verdict"])
+        if verdict in _SUBSTANTIVE_VERDICTS:
+            solo.append(verdict)
+    session = list(session_verdicts.values())
+    return ReviewValueReport(
+        solo_reviews=len(solo),
+        solo_blocks=sum(1 for verdict in solo if verdict in _BLOCKING_VERDICTS),
+        session_reviews=len(session),
+        session_blocks=sum(
+            1 for verdict in session if verdict in _BLOCKING_VERDICTS
+        ),
+        margin=margin,
+        minimum_sample=minimum_sample,
+    )
+
+
+def effective_session_cap(db: Any, configured: int) -> int:
+    """Cap grouped sessions by the measured review value, never above it.
+
+    The owner setting stays authoritative for a smaller number; only a
+    measured block-rate drop below the margin lowers the cap, and then to
+    :data:`MEASURED_SESSION_CAP`.  A store with too few samples leaves the
+    configured value unchanged.
+    """
+    validated = _validated_max_lanes(configured, "review_session_max_lanes")
+    return min(validated, review_value_report(db).recommended_max_lanes)
 
 
 # ---------------------------------------------------------------------------

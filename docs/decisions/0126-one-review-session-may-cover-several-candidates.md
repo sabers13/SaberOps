@@ -90,6 +90,11 @@ lines per lane, with an oversized lane reviewed solo.
   would land.
 - The review limit is now a per-session budget as well as a per-lane one; the
   owner accepted sampling the first ten sessions to check attention.
+- The grouped and solo per-lane block rates are compared deterministically
+  (`orch batch review-value`, at least ten substantive reviews on each side). A
+  grouped rate more than ten percentage points below the measured solo baseline
+  lowers the effective session cap to 3; too few samples never guess, and the
+  owner setting itself is not rewritten.
 - The session is one more evidence source in a place that previously had two;
   the one-seam refactor from lane R1 means the predicate is
   still written once.
@@ -101,7 +106,9 @@ lines per lane, with an oversized lane reviewed solo.
 - No derived batch verdict, no stack gate, no acceptance, no undo (the batch
   gate/acceptance lane).
 - No failure attribution or prefix bisection (its own lane).
-- No scheduler hook and no automatic batch formation (the plan-integration
-  lane); grouping happens only through the explicit owner verb.
+- No scheduler hook in this lane; plan-driven batch formation arrives with the
+  plan-integration lane (H74), where the scheduler records and stacks a batch
+  for a ready wave but still runs no session of its own. Grouping at run time
+  remains the explicit owner verb.
 - No second review call for a pure integration tree.
 - No web acceptance page and no MCP mutation surface.

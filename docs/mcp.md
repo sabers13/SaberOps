@@ -234,8 +234,14 @@ question instead of landing. Stacking is deterministic — recomputing the same
 members reproduces the same commit or abandons the batch.
 
 `orch batch list|show|accept|reject|undo` complete the surface, and grouped
-review stays off by default (`review_session_max_lanes` = 1): batching happens
-only through these explicit owner verbs.
+review stays off by default (`review_session_max_lanes` = 1). Batching happens
+through these explicit owner verbs, or automatically when a plan wave reaches at
+least three candidate-ready lanes on one base: the scheduler tick after dispatch
+(the same pause and planning-session rules as auto-refresh) records and stacks
+one batch per project and renders it in `STATE.md` and the `plan_status`
+projection as `batch <id> (L1,L2,L4) - stacked, awaiting owner`. Formation runs
+no gate, reviews nothing and accepts nothing; a two-lane wave and a project that
+already has an unfinished batch keep the per-lane path.
 `orch batch accept BATCH_ID` derives the batch verdict from every member's own
 candidate-linked review (dispatch, carried under ADR-0116, or a grouped-session
 verdict when one exists — never a second reviewer call), runs the stack gate
@@ -264,6 +270,11 @@ reproduces the ordinary per-run review). The limits are 4 lanes, 40 KB of diff
 per lane, 160 KB per session and 1500 changed lines per lane; a lane over a
 limit is reviewed solo on its own run. The verb reviews only: it runs no gate,
 accepts nothing and lands nothing. It is owner-only and never an MCP tool.
+`orch batch review-value` is a read-only report of the grouped per-lane block
+rate beside the solo baseline in the same store; when there are at least ten
+substantive reviews on each side and grouping lags the baseline by more than ten
+percentage points, the effective session cap drops to 3 for the next
+`orch batch review` (the owner setting is not rewritten).
 
 `catch_up` is the read-only handoff for a new planning session. It returns the
 original request, the current candidate commit, the latest gate check and

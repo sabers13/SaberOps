@@ -1,7 +1,7 @@
 # ADR-0127: Reviewed lanes land as one batch, gated and accepted once
 
-- **Status:** Accepted. Implemented in phase 1.1 lanes R4 (H72) and R5 (H73);
-  amends [ADR-0008](0008-candidate-bound-acceptance.md) rule 2.
+- **Status:** Accepted. Implemented in phase 1.1 lanes R4 (H72), R5 (H73) and
+  R6 (H74); amends [ADR-0008](0008-candidate-bound-acceptance.md) rule 2.
 - **Date:** 2026-11-29
 - **Decider:** Saber (owner). Answer to the grouped-review and merge-queue
   design: "all recommended"; implementation authorized by the later
@@ -46,9 +46,14 @@ recommended decisions on 2026-11-29.
    `(lane_id, job_id, run_id, candidate_sha)`, the combined commit, the gate
    receipt, the review evidence and a status. One queue is per project; a batch
    may carry an optional `plan_id`. `MIN_BATCH = 3`, so a two-lane wave keeps
-   today's per-lane path. Batches are formed only by the explicit
-   `orch batch create` verb in this lane (the plan scheduler is a later lane),
-   and grouped review stays off (`review_session_max_lanes` default 1).
+   today's per-lane path. A batch is formed by the explicit `orch batch create`
+   verb or, from lane R6 (H74), by the plan scheduler after dispatch: a wave of
+   at least three candidate-ready lanes on one base is recorded and stacked
+   once per project, under the same pause and planning-session rules as
+   auto-refresh, and appears in `STATE.md` as
+   `batch <id> (L1,L2,L4) - stacked, awaiting owner`. Formation runs no gate,
+   reviews nothing and accepts nothing; grouped review stays off
+   (`review_session_max_lanes` default 1).
 2. **Stacking never resolves a conflict.** Members are merged one at a time in
    landing order with `git merge --no-ff` semantics onto the base, with a fixed
    identity and timestamp so a recomputed stack reproduces the recorded SHA. A
@@ -126,8 +131,9 @@ Out of scope, per the design report: an external merge-queue service, forge
 APIs, push, PR, conflict resolution, rebase or octopus landings, per-lane undo
 inside a batch, a new scheduler loop, web acceptance pages, pairing or
 cross-project batches, and batched implementation (one worker per lane stays
-untouched). Grouped review sessions and plan-driven batch formation are later
-lanes.
+untouched). Grouped review sessions stay an explicit owner verb. Plan-driven
+formation hooks the existing tick (lane R6, H74) but still runs no gate, review
+or accept of its own.
 
 ## 3. Owner's words
 

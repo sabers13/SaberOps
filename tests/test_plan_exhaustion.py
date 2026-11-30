@@ -3202,6 +3202,11 @@ _p6_LANES: list[dict[str, Any]] = [
     {"id": "C", "title": "Third lane", "wave": "0"},
 ]
 
+_p6_FOUR_LANES: list[dict[str, Any]] = [
+    *_p6_LANES,
+    {"id": "D", "title": "Fourth lane", "wave": "0"},
+]
+
 
 # ---------------------------------------------------------------------------
 # Rig helpers
@@ -3345,17 +3350,20 @@ def _p6_run_lane(
 
 
 def _prepare_wave(
-    _p6_rig: RigEnvironment, files: Mapping[str, str]
+    _p6_rig: RigEnvironment,
+    files: Mapping[str, str],
+    lanes: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Run]:
     """Activate the plan, run every lane and return its completed run."""
+    lane_defs = list(_p6_LANES if lanes is None else lanes)
     db = _p6_rig.db()
-    _p6_activate(_p6_rig, _p6_LANES[: len(files)])
+    _p6_activate(_p6_rig, lane_defs[: len(files)])
     plan = get_plan(db, _p6_PLAN_ID)
     assert plan is not None
     activation_head = plan_target_head(plan)
     assert activation_head is not None
     runs: dict[str, Run] = {}
-    for lane in _p6_LANES:
+    for lane in lane_defs:
         if lane["id"] not in files:
             continue
         runs[lane["id"]] = _p6_run_lane(
@@ -3396,6 +3404,87 @@ def _p6_events(db: Database, kind: str) -> list[dict[str, Any]]:
 
 def _run_count(db: Database) -> int:
     return len(db.list_runs(limit=1000))
+
+
+def _p6_batches(db: Database) -> tuple[Any, ...]:
+    from saberops.merge_queue import list_batches
+
+    plan = get_plan(db, _p6_PLAN_ID)
+    assert plan is not None
+    return list_batches(db, project_id=plan.project_id)
+
+
+def _p6_fake_stack_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[Any]:
+    """Replace the stack gate with a receipt-producing fake (no test gate)."""
+    from saberops.gate_runner import GateReceipt, GateRunner, GateScratchBackend
+    from saberops.models import GateScratchMode
+
+    calls: list[Any] = []
+
+    def fake_run(
+        self: Any,
+        request: Any,
+        *,
+        post_gate_sha_resolver: Any = None,
+        disk_guard: Any = None,
+    ) -> Any:
+        _ = (self, disk_guard)
+        calls.append(request)
+        sha, clean = (
+            post_gate_sha_resolver()
+            if post_gate_sha_resolver is not None
+            else (request.candidate_sha, True)
+        )
+        return GateReceipt(
+            requested_scratch_mode=GateScratchMode.DISK,
+            actual_scratch_backend=GateScratchBackend.DISK,
+            fallback_reason=None,
+            scratch_path="",
+            candidate_sha=request.candidate_sha,
+            post_gate_candidate_sha=sha,
+            post_gate_worktree_clean=clean,
+            gate_command=request.gate_command,
+            exit_code=0,
+            start_timestamp=current_iso_timestamp(),
+            end_timestamp=current_iso_timestamp(),
+            duration_seconds=0.0,
+            log_path="",
+            log_digest="",
+            stdout_excerpt="",
+            stderr_excerpt="",
+            timed_out=False,
+        )
+
+    monkeypatch.setattr(GateRunner, "run", fake_run)
+    return calls
+
+
+def _p6_count_cas(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str, str]]:
+    """Count target compare-and-swaps while delegating to the real one."""
+    from saberops.git import GitManager
+
+    real = GitManager.compare_and_swap_ref
+    calls: list[tuple[str, str, str]] = []
+
+    def counting(
+        repo_path: Path | str,
+        ref: str,
+        *,
+        expected_old_sha: str,
+        new_target_sha: str,
+    ) -> str:
+        calls.append((ref, expected_old_sha, new_target_sha))
+        return real(
+            repo_path,
+            ref,
+            expected_old_sha=expected_old_sha,
+            new_target_sha=new_target_sha,
+        )
+
+    monkeypatch.setattr(GitManager, "compare_and_swap_ref", counting)
+    return calls
 
 
 @pytest.mark.packaged_routing_default
@@ -3641,6 +3730,181 @@ def test_closed_planning_cli_pauses_auto_refresh(
     assert _p6_events(db, "plan_lane_refreshed") == []
     assert _lanes(db)["B"].state == "stale"
     assert _p6_git(_p6_rig.repo, "rev-parse", "HEAD") == head
+
+
+@pytest.mark.packaged_routing_default
+# ---------------------------------------------------------------------------
+# Batch formation: one wave, one queue entry, one landing
+# ---------------------------------------------------------------------------
+
+
+def test_plan_tick_forms_one_batch_for_a_four_lane_wave(
+    _p6_rig: RigEnvironment, _p6_planner: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Closest: ``test_auto_refresh_rebuilds_in_landing_order_without_accepting``.
+
+    That test drives the tick's landing preparation one stale sibling at a
+    time and proves it never accepts; it has no batch record, no combined
+    commit and no owner accept for a set.  Batch formation is the other landing
+    path R6 adds, so it needs its own four-lane wave assertion.
+
+    Four candidate-ready lanes that share one base form exactly one batch in
+    the tick, the projection names it, a second tick forms nothing, and the
+    owner's one accept runs one stack gate and moves the target with one CAS.
+    """
+    from saberops.merge_queue import (
+        BatchStatus,
+        MemberStatus,
+        accept_batch,
+        batch_members,
+        get_batch,
+    )
+
+    db = _p6_rig.db()
+    runs = _prepare_wave(
+        _p6_rig,
+        {
+            "A": "lane-a.txt",
+            "B": "lane-b.txt",
+            "C": "lane-c.txt",
+            "D": "lane-d.txt",
+        },
+        lanes=_p6_FOUR_LANES,
+    )
+    plan = get_plan(db, _p6_PLAN_ID)
+    assert plan is not None
+    base = plan_target_head(plan)
+    assert base is not None
+
+    _p6_tick(db)
+
+    batches = _p6_batches(db)
+    assert len(batches) == 1
+    batch = batches[0]
+    assert batch.plan_id == _p6_PLAN_ID
+    assert batch.status is BatchStatus.STACKED
+    assert batch.base_sha == base
+    assert batch.combined_sha is not None
+    members = batch_members(db, batch.batch_id)
+    assert [member.lane_id for member in members] == ["A", "B", "C", "D"]
+    assert {member.run_id for member in members} == {
+        runs[lane].id for lane in "ABCD"
+    }
+    assert {member.status for member in members} == {MemberStatus.STACKED}
+    assert (
+        _p6_git(_p6_rig.repo, "rev-parse", f"refs/heads/{batch.branch}")
+        == batch.combined_sha
+    )
+    formed = _p6_events(db, "plan_batch_formed")
+    assert len(formed) == 1
+    assert formed[0]["batch_id"] == batch.batch_id
+    assert formed[0]["lane_ids"] == ["A", "B", "C", "D"]
+    # The target itself has not moved: formation is not acceptance.
+    assert _p6_git(_p6_rig.repo, "rev-parse", "HEAD") == base
+
+    # The rendered projection names the queue entry and the one owner action.
+    text = plan_state_path(plan).read_text(encoding="utf-8")
+    assert f"batch {batch.batch_id} (A,B,C,D) - stacked, awaiting owner" in text
+    assert f"`orch batch accept {batch.batch_id}`" in text
+    state = project_plan_state(db, plan)
+    assert [item.batch_id for item in state.batches] == [batch.batch_id]
+    assert state.to_dict()["batches"][0]["status"] == "STACKED"
+
+    # One queue per project: a second tick forms no second batch.
+    _p6_tick(db)
+    assert len(_p6_batches(db)) == 1
+    assert len(_p6_events(db, "plan_batch_formed")) == 1
+
+    gate_calls = _p6_fake_stack_gate(monkeypatch)
+    cas_calls = _p6_count_cas(monkeypatch)
+    result = accept_batch(db, batch.batch_id)
+
+    assert result.accepted is True, result.error
+    assert len(gate_calls) == 1
+    assert gate_calls[0].candidate_sha == batch.combined_sha
+    assert cas_calls == [("refs/heads/main", base, batch.combined_sha)]
+    assert _p6_git(_p6_rig.repo, "rev-parse", "HEAD") == batch.combined_sha
+    stored = get_batch(db, batch.batch_id)
+    assert stored is not None and stored.status is BatchStatus.LANDED
+    for lane in "ABCD":
+        assert job_is_accepted(db, _p6_lane_job(db, lane)) is True
+        accepted = db.get_events_by_type(runs[lane].id, "run_accepted")
+        assert len(accepted) == 1
+        assert accepted[0].payload is not None
+        assert accepted[0].payload["via_batch"] == batch.batch_id
+        assert (_p6_rig.repo / f"lane-{lane.lower()}.txt").exists()
+
+    _p6_tick(db)
+    text = plan_state_path(plan).read_text(encoding="utf-8")
+    assert f"batch {batch.batch_id} (A,B,C,D) - landed" in text
+
+
+@pytest.mark.packaged_routing_default
+def test_plan_tick_leaves_a_two_lane_wave_on_the_per_lane_path(
+    _p6_rig: RigEnvironment, _p6_planner: Any
+) -> None:
+    """Closest: ``test_plan_tick_forms_one_batch_for_a_four_lane_wave``.
+
+    That test proves a four-lane wave forms one batch; the minimum is the other
+    half of the same rule, and it has no three-lane wave to assert against.
+    ``MIN_BATCH = 3`` means two lanes keep today's cheaper per-lane path.
+    """
+    db = _p6_rig.db()
+    _prepare_wave(
+        _p6_rig,
+        {"A": "lane-a.txt", "B": "lane-b.txt"},
+        lanes=_p6_LANES,
+    )
+    plan = get_plan(db, _p6_PLAN_ID)
+    assert plan is not None
+    base = plan_target_head(plan)
+
+    _p6_tick(db)
+
+    assert _p6_batches(db) == ()
+    assert _p6_events(db, "plan_batch_formed") == []
+    text = plan_state_path(plan).read_text(encoding="utf-8")
+    assert "## Batches" not in text
+    assert _lanes(db)["A"].state == "candidate"
+    assert _lanes(db)["B"].state == "candidate"
+    assert _p6_git(_p6_rig.repo, "rev-parse", "HEAD") == base
+
+
+@pytest.mark.packaged_routing_default
+def test_closed_planning_cli_pauses_batch_formation(
+    _p6_rig: RigEnvironment, _p6_planner: Any
+) -> None:
+    """Closest: ``test_closed_planning_cli_pauses_auto_refresh``.
+
+    That test proves the closed planning session stops the landing refresh; it
+    has only two lanes, so it can never form a batch even unpaused.  This one
+    has a full three-lane wave and proves the pause, not the minimum, is what
+    keeps the queue empty.
+    """
+    db = _p6_rig.db()
+    _prepare_wave(
+        _p6_rig,
+        {"A": "lane-a.txt", "B": "lane-b.txt", "C": "lane-c.txt"},
+        lanes=_p6_LANES,
+    )
+    plan = get_plan(db, _p6_PLAN_ID)
+    assert plan is not None
+    base = plan_target_head(plan)
+
+    # The owner closes the planning CLI and the attended terminal.
+    assert _p6_planner.release() is True
+    _p6_rig.end_attendance()
+    gate = refresh_gate(db)
+    assert gate.closed is True
+
+    _p6_tick(db)
+
+    assert _p6_batches(db) == ()
+    assert _p6_events(db, "plan_batch_formed") == []
+    assert _lanes(db)["A"].state == "candidate"
+    text = plan_state_path(plan).read_text(encoding="utf-8")
+    assert "## Batches" not in text
+    assert _p6_git(_p6_rig.repo, "rev-parse", "HEAD") == base
 
 
 @pytest.mark.packaged_routing_default

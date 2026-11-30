@@ -2015,11 +2015,29 @@ def scheduler_tick(
     except Exception:
         logging.getLogger(__name__).exception("plan landing refresh failed")
 
-    # 1f. Auto-accept. Deliberately after dispatch and the landing refresh:
-    # accepting a local candidate runs the post-integration gate, so it must
-    # never delay this tick's dispatch.  At most one candidate is accepted per
-    # tick.  The pass refuses unless the effective owner mode is away or
-    # critical-only and the work gate is open, and it never pushes.
+    # 1f. Plan batch formation. Deliberately after dispatch and the landing
+    # refresh: forming a batch only stacks candidate commits in the object
+    # store (no gate, no review, no accept), and the owner still accepts the
+    # whole set with one action.  It obeys the same work-gate, owner-mode and
+    # planning-session pause rules as auto-refresh, and a two-lane wave or a
+    # project that already has an unfinished batch is left on the per-lane
+    # path.  At most one batch per project is formed.
+    try:
+        from saberops.plan_runner import form_plan_batches
+
+        batch_results = form_plan_batches(db, now=moment)
+        if any(result.formed for result in batch_results):
+            from saberops.plan_state import render_active_plan_states
+
+            render_active_plan_states(db, now=moment)
+    except Exception:
+        logging.getLogger(__name__).exception("plan batch formation failed")
+
+    # 1g. Auto-accept. Deliberately after dispatch, the landing refresh and
+    # batch formation: accepting a local candidate runs the post-integration
+    # gate, so it must never delay this tick's dispatch.  At most one candidate
+    # is accepted per tick.  The pass refuses unless the effective owner mode is
+    # away or critical-only and the work gate is open, and it never pushes.
     try:
         from saberops.auto_accept import auto_accept_next_candidate
 

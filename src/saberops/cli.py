@@ -1349,6 +1349,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Persist the maximum lanes one grouped review session may cover (1..4).",
     )
     batch_configure.add_argument("--json", action="store_true", help="JSON output")
+    batch_review_value = batch_sub.add_parser(
+        "review-value",
+        help=(
+            "Compare grouped-session and solo per-lane block rates; a measured "
+            "drop lowers the session cap to 3."
+        ),
+    )
+    batch_review_value.add_argument(
+        "--db", type=str, default=None, help="Path to SQLite database."
+    )
+    batch_review_value.add_argument("--json", action="store_true", help="JSON output")
     batch_list = batch_sub.add_parser(
         "list", help="List recorded batches, newest first."
     )
@@ -4681,6 +4692,26 @@ def handle_batch_configure(args: argparse.Namespace) -> int:
     return 0
 
 
+def handle_batch_review_value(args: argparse.Namespace) -> int:
+    """Handle ``orch batch review-value``: grouped vs solo block rates."""
+    from saberops.db import Database
+    from saberops.review_session import ReviewSessionError, review_value_report
+
+    try:
+        report = review_value_report(Database(args.db))
+    except ReviewSessionError as exc:
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "errors": [str(exc)]}, indent=2, sort_keys=True))
+        else:
+            print(f"[!] {exc}", file=sys.stderr)
+        return 1
+    if getattr(args, "json", False):
+        print(json.dumps({"ok": True, **report.to_dict()}, indent=2, sort_keys=True))
+        return 0
+    print(report.render())
+    return 0
+
+
 def _session_verdict_payload(
     lane_id: str, run_id: str, review: Any, *, via: str, reason: str | None = None
 ) -> dict[str, Any]:
@@ -4797,6 +4828,9 @@ def handle_batch_review(args: argparse.Namespace) -> int:
             if args.max_lanes is not None
             else review_session_max_lanes()
         )
+        from saberops.review_session import effective_session_cap
+
+        max_lanes = effective_session_cap(db, max_lanes)
         plan = plan_session([lane.member for lane in lanes], max_lanes)
         grouped_members = set(plan.grouped)
         grouped = [lane for lane in lanes if lane.member in grouped_members]
@@ -10095,6 +10129,8 @@ def _dispatch(args: argparse.Namespace) -> int:
             return handle_batch_review(args)
         elif args.batch_command == "configure":
             return handle_batch_configure(args)
+        elif args.batch_command == "review-value":
+            return handle_batch_review_value(args)
         elif args.batch_command == "list":
             return handle_batch_list(args)
         elif args.batch_command == "show":

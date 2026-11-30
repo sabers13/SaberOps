@@ -1,5 +1,5 @@
 {
-  "logic_lines": 193679,
-  "suppression_comments": 400,
-  "reason": "R5 batch gate failure attribution: static attribution, bounded prefix bisection, INFRA/TIMEOUT retry-once, interaction report, tests"
+  "logic_lines": 194533,
+  "suppression_comments": 401,
+  "reason": "R5 batch gate failure attribution and R6 plan-driven batch formation with review-value measurement (static attribution, bounded prefix bisection, scheduler formation hook, plan projection, block-rate report and their tests)"
 }

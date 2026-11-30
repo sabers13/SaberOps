@@ -28,6 +28,8 @@ from saberops.models import (
     Attempt,
     AttemptStatus,
     DispatchStage,
+    ReviewResult,
+    ReviewVerdict,
     Run,
     RunStatus,
     Tier,
@@ -739,3 +741,135 @@ def test_session_partial_answer_gets_exactly_one_format_reask(
     payload = retries[0].payload
     assert isinstance(payload, dict)
     assert payload["usable"] is complete
+
+
+def test_review_value_report_compares_grouped_and_solo_block_rates(
+    isolated: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Closest: ``test_session_review_records_one_bound_verdict_per_lane``.
+
+    That test proves a session writes one bound verdict per lane; it has no
+    solo baseline and no history, so it cannot measure whether grouping lowered
+    the block rate.  The report is the deterministic rule the owner accepted
+    (design report §6): a grouped block rate more than ten points below the
+    measured solo baseline drops the session cap to 3, and too few samples
+    never guess.
+    """
+    from saberops.cli import main as cli_main
+    from saberops.review_session import (
+        MAX_SESSION_LANES,
+        MEASURED_SESSION_CAP,
+        REVIEW_VALUE_MARGIN,
+        SESSION_VERDICT_EVENT,
+        effective_session_cap,
+        review_value_report,
+    )
+
+    run_id = "run_0123456789ab_abcdef1234"
+
+    def build_store(name: str, solo_blocks: int, grouped_blocks: int) -> Database:
+        db = Database(tmp_path / f"{name}.db")
+        db.create_run(
+            Run(
+                id=run_id,
+                task=f"review value {name}",
+                target_repo=str(tmp_path),
+                base_commit="0" * 40,
+                tier=Tier.T1,
+                training_allowed=True,
+                gate_command="true",
+                status=RunStatus.COMPLETED,
+                created_at=_CREATED,
+            )
+        )
+        for index in range(10):
+            db.create_review(
+                ReviewResult(
+                    id=f"rev_solo_{name}_{index}",
+                    run_id=run_id,
+                    provider="fake",
+                    model="fake-reviewer",
+                    verdict=(
+                        ReviewVerdict.BLOCK
+                        if index < solo_blocks
+                        else ReviewVerdict.PASS
+                    ),
+                    summary="solo lane",
+                    created_at=_CREATED,
+                )
+            )
+        for index in range(10):
+            review_id = f"rev_session_{name}_{index}"
+            verdict = (
+                ReviewVerdict.BLOCK
+                if index < grouped_blocks
+                else ReviewVerdict.PASS
+            )
+            db.create_review(
+                ReviewResult(
+                    id=review_id,
+                    run_id=run_id,
+                    provider="fake",
+                    model="session-reviewer",
+                    verdict=verdict,
+                    summary="session lane",
+                    created_at=_CREATED,
+                )
+            )
+            db.record_event(
+                run_id,
+                SESSION_VERDICT_EVENT,
+                payload={
+                    "review_id": review_id,
+                    "verdict": verdict.value,
+                    "session_id": f"session_{name}",
+                    "candidate_sha": "1" * 40,
+                },
+            )
+        # A derived batch verdict is a conjunction, never an independent
+        # sample, so the report must ignore it even when it is a BLOCK.
+        db.create_review(
+            ReviewResult(
+                id=f"rev_batch_{name}",
+                run_id=run_id,
+                provider="batch",
+                model="derived",
+                verdict=ReviewVerdict.PASS,
+                summary="derived batch verdict",
+                created_at=_CREATED,
+            )
+        )
+        return db
+
+    degraded = build_store("degraded", solo_blocks=5, grouped_blocks=2)
+    report = review_value_report(degraded)
+    assert (report.solo_reviews, report.solo_blocks) == (10, 5)
+    assert (report.session_reviews, report.session_blocks) == (10, 2)
+    assert report.sample_sufficient is True
+    assert report.within_margin is False
+    assert report.recommended_max_lanes == MEASURED_SESSION_CAP == 3
+    assert effective_session_cap(degraded, MAX_SESSION_LANES) == 3
+    assert effective_session_cap(degraded, 2) == 2
+
+    within = build_store("within", solo_blocks=5, grouped_blocks=5)
+    assert review_value_report(within).within_margin is True
+    assert review_value_report(within).recommended_max_lanes == MAX_SESSION_LANES
+    assert effective_session_cap(within, MAX_SESSION_LANES) == MAX_SESSION_LANES
+
+    empty = Database(tmp_path / "empty.db")
+    thin = review_value_report(empty)
+    assert thin.sample_sufficient is False
+    assert thin.within_margin is True
+    assert thin.recommended_max_lanes == MAX_SESSION_LANES
+    assert effective_session_cap(empty, MAX_SESSION_LANES) == MAX_SESSION_LANES
+    assert REVIEW_VALUE_MARGIN == 0.10
+
+    code = cli_main(
+        ["batch", "review-value", "--db", str(degraded.db_path), "--json"]
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 0
+    assert payload["ok"] is True
+    assert payload["recommended_max_lanes"] == 3
+    assert payload["session_block_rate"] == 0.2
+    assert payload["solo_block_rate"] == 0.5

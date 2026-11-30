@@ -73,7 +73,7 @@ from saberops.jobs.models import (
     coerce_difficulty,
 )
 from saberops.jobs.service import cancel_job, submit_job
-from saberops.models import Run, RunStatus
+from saberops.models import AttemptStatus, Run, RunStatus
 from saberops.plan_file import (
     ParsedPlan,
     PlanFileError,
@@ -122,6 +122,10 @@ __all__ = [
     "lane_digest",
     "lane_refresh_failure",
     "lane_run",
+    "LaneCandidate",
+    "PlanBatchResult",
+    "candidate_ready_lanes",
+    "form_plan_batches",
     "lane_touches_for_job",
     "lane_touches_for_run",
     "latest_lane_refresh_event",
@@ -501,6 +505,29 @@ class PlanRefreshResult:
     plan_id: str
     outcomes: tuple[RefreshOutcome, ...] = ()
     stopped: str | None = None
+
+
+@dataclass(frozen=True)
+class LaneCandidate:
+    """One candidate-ready lane whose run shares the plan's current target."""
+
+    lane_id: str
+    wave: str
+    job_id: str
+    run_id: str
+    candidate_sha: str
+
+
+@dataclass(frozen=True)
+class PlanBatchResult:
+    """What one tick's batch-formation pass did to one plan."""
+
+    plan_id: str
+    batch_id: str | None = None
+    formed: bool = False
+    stopped: str | None = None
+    lane_ids: tuple[str, ...] = ()
+    error: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -2606,6 +2633,299 @@ def refresh_stale_plan_candidates(
         except Exception:
             logging.getLogger(__name__).exception(
                 "plan %s landing refresh failed", plan.plan_id
+            )
+    return tuple(results)
+
+
+# ---------------------------------------------------------------------------
+# Plan-driven batch formation
+# ---------------------------------------------------------------------------
+
+#: A batch in one of these states means the project already has a landing
+#: queue entry that needs the owner or the engine, so the tick forms no second
+#: batch (one queue per project, design report §3.1, owner decision 7).
+_OPEN_BATCH_STATES = frozenset(
+    {
+        "QUEUED",
+        "STACKING",
+        "STACKED",
+        "REVIEWING",
+        "GATING",
+        "PASSED",
+        "GATE_FAILED",
+        "LANDING",
+        "BLOCKED",
+    }
+)
+
+
+def candidate_ready_lanes(
+    db: Any, plan: PlanRecord
+) -> tuple[LaneCandidate, ...]:
+    """Candidate-ready lanes whose run shares the plan's current target.
+
+    This is the batch sibling of :func:`stale_candidate_lanes`: one lane per job
+    whose run is ``COMPLETED``, whose final attempt is the candidate commit, and
+    whose base is exactly the target head.  Ordered by ``(wave, lane id)``, the
+    one landing order the refresh queue and the ledger already use.
+    """
+    head = plan_target_head(plan)
+    if not head:
+        return ()
+    try:
+        revision = plan.plan_store().get_revision(plan.project_id, plan.active_version)
+    except (PlanNotFoundError, PlanTamperError, PlanValidationError) as exc:
+        raise PlanRunnerError(
+            f"plan {plan.plan_id!r} revision {plan.active_version!r} is unreadable: {exc}"
+        ) from exc
+    rows = _lane_rows(db, plan.plan_id)
+    candidates: list[LaneCandidate] = []
+    for task in revision.tasks:
+        if task.run == "owner":
+            continue
+        row = rows.get(task.task_id)
+        if row is None or not row.job_id:
+            continue
+        if row.superseded_by:
+            continue
+        job = store.get_job(db, row.job_id)
+        if job is None or job.state is not JobState.SUCCEEDED:
+            continue
+        if job_is_accepted(db, job):
+            continue
+        run, run_store_ = lane_run(db, job, accepted=False)
+        if run is None or run.status is not RunStatus.COMPLETED:
+            continue
+        if run.base_commit != head:
+            continue
+        attempts = run_store_.get_attempts_for_run(run.id)
+        final = next(
+            (
+                attempt
+                for attempt in reversed(attempts)
+                if attempt.status is AttemptStatus.SUCCESS and attempt.commit_sha
+            ),
+            None,
+        )
+        if final is None or final.commit_sha is None:
+            continue
+        candidates.append(
+            LaneCandidate(
+                lane_id=task.task_id,
+                wave=task.wave or task.phase,
+                job_id=job.job_id,
+                run_id=run.id,
+                candidate_sha=final.commit_sha,
+            )
+        )
+    candidates.sort(key=lambda lane: (*wave_sort_key(lane.wave), lane.lane_id))
+    return tuple(candidates)
+
+
+def _open_batch_for_project(db: Any, project_id: str) -> Any | None:
+    """The project's landing queue entry that is not finished yet, if any."""
+    from saberops.merge_queue import BatchStatus, list_batches
+
+    open_states = {BatchStatus(value) for value in _OPEN_BATCH_STATES}
+    for batch in list_batches(db, project_id=project_id, limit=25):
+        if batch.status in open_states:
+            return batch
+    return None
+
+
+def _form_plan_batch(
+    db: Any, plan: PlanRecord, *, now: datetime | None
+) -> PlanBatchResult:
+    from saberops.merge_queue import (
+        MIN_BATCH,
+        BatchMemberRequest,
+        MemberStatus,
+        MergeQueueError,
+        batch_members,
+        create_batch,
+        reject_batch,
+        stack_batch,
+    )
+
+    refusal = _submission_refusal(db, plan=plan, owner_initiated=False)
+    if refusal is not None:
+        return PlanBatchResult(plan.plan_id, stopped=f"paused:{refusal}")
+    open_batch = _open_batch_for_project(db, plan.project_id)
+    if open_batch is not None:
+        return PlanBatchResult(
+            plan.plan_id, batch_id=open_batch.batch_id, stopped="batch_open"
+        )
+    lanes = candidate_ready_lanes(db, plan)
+    if len(lanes) < MIN_BATCH:
+        return PlanBatchResult(
+            plan.plan_id,
+            stopped="below_min_batch" if lanes else None,
+            lane_ids=tuple(lane.lane_id for lane in lanes),
+        )
+    head = plan_target_head(plan)
+    branch = GitManager.get_current_branch(plan.repo) if plan.repo else None
+    if not head or not branch:
+        return PlanBatchResult(plan.plan_id, stopped="target_unreadable")
+
+    lane_ids = tuple(lane.lane_id for lane in lanes)
+    try:
+        batch = create_batch(
+            db,
+            project_id=plan.project_id,
+            target_repo=plan.repo,
+            target_branch=branch,
+            base_sha=head,
+            members=[
+                BatchMemberRequest(
+                    lane_id=lane.lane_id,
+                    run_id=lane.run_id,
+                    candidate_sha=lane.candidate_sha,
+                    job_id=lane.job_id,
+                )
+                for lane in lanes
+            ],
+            plan_id=plan.plan_id,
+            now=now,
+        )
+        stacked = stack_batch(db, batch.batch_id)
+    except MergeQueueError as exc:
+        _event(
+            db,
+            plan_id=plan.plan_id,
+            kind="plan_batch_failed",
+            event_key=(
+                f"plan:{plan.plan_id}:batch_failed:"
+                f"{hashlib.sha256(str(exc).encode()).hexdigest()[:12]}"
+            ),
+            payload={
+                "lane_ids": list(lane_ids),
+                "base_sha": head,
+                "error": str(exc),
+            },
+            now=now,
+        )
+        return PlanBatchResult(
+            plan.plan_id,
+            formed=False,
+            stopped="batch_failed",
+            lane_ids=lane_ids,
+            error=str(exc),
+        )
+    if stacked.owner_question is not None:
+        _event(
+            db,
+            plan_id=plan.plan_id,
+            kind="plan_batch_blocked",
+            event_key=f"plan:{plan.plan_id}:batch:{batch.batch_id}:blocked",
+            payload={
+                "batch_id": batch.batch_id,
+                "lane_ids": list(lane_ids),
+                "base_sha": head,
+                "owner_question": stacked.owner_question,
+            },
+            now=now,
+        )
+        return PlanBatchResult(
+            plan.plan_id,
+            batch_id=batch.batch_id,
+            stopped="batch_blocked",
+            lane_ids=lane_ids,
+            error=stacked.owner_question,
+        )
+    remaining = [
+        member
+        for member in batch_members(db, batch.batch_id)
+        if member.status is MemberStatus.STACKED
+    ]
+    if stacked.combined_sha is None or len(remaining) < MIN_BATCH:
+        # A conflict is never resolved and a two-lane remainder is not worth a
+        # batch (owner decision 6); the candidates all stay ready on their own.
+        reject_batch(
+            db,
+            batch.batch_id,
+            note=(
+                f"fewer than {MIN_BATCH} lanes survived stacking; "
+                "the per-lane path applies"
+            ),
+        )
+        _event(
+            db,
+            plan_id=plan.plan_id,
+            kind="plan_batch_below_min",
+            event_key=f"plan:{plan.plan_id}:batch:{batch.batch_id}:below_min",
+            payload={
+                "batch_id": batch.batch_id,
+                "lane_ids": list(lane_ids),
+                "stacked_lane_ids": [
+                    member.lane_id
+                    for member in batch_members(db, batch.batch_id)
+                    if member.status is MemberStatus.STACKED
+                ],
+                "base_sha": head,
+            },
+            now=now,
+        )
+        return PlanBatchResult(
+            plan.plan_id,
+            batch_id=batch.batch_id,
+            stopped="below_min_batch",
+            lane_ids=lane_ids,
+        )
+    _event(
+        db,
+        plan_id=plan.plan_id,
+        kind="plan_batch_formed",
+        event_key=f"plan:{plan.plan_id}:batch:{batch.batch_id}:formed",
+        payload={
+            "batch_id": batch.batch_id,
+            "base_sha": head,
+            "combined_sha": stacked.combined_sha,
+            "lane_ids": [member.lane_id for member in remaining],
+            "run_ids": [member.run_id for member in remaining],
+        },
+        now=now,
+    )
+    return PlanBatchResult(
+        plan.plan_id,
+        batch_id=batch.batch_id,
+        formed=True,
+        lane_ids=tuple(member.lane_id for member in remaining),
+    )
+
+
+def form_plan_batches(
+    db: Any, *, now: datetime | None = None
+) -> tuple[PlanBatchResult, ...]:
+    """Form one batch per plan whose candidate-ready lanes share the target.
+
+    Runs from the scheduler tick after dispatch, obeying the same work-gate,
+    owner-mode and planning-session pause rules as auto-refresh.  Forming a
+    batch stacks candidates in the object store (seconds) and records it for
+    the owner; it runs no gate, reviews nothing, accepts nothing and pushes
+    nothing.  ``MIN_BATCH = 3`` and one queue per project: a two-lane wave and a
+    project with an unfinished batch both keep today's per-lane path.
+
+    This is the plan-scheduler half of the batch queue (design report §8 R6);
+    the explicit ``orch batch create`` verb remains the manual path.
+    """
+    from saberops.merge_queue import ensure_merge_queue_tables
+
+    ensure_plan_tables(db)
+    ensure_merge_queue_tables(db)
+    results: list[PlanBatchResult] = []
+    for plan in list_active_plans(db):
+        try:
+            results.append(_form_plan_batch(db, plan, now=now))
+        except Exception as exc:
+            logging.getLogger(__name__).exception(
+                "plan %s batch formation failed", plan.plan_id
+            )
+            results.append(
+                PlanBatchResult(
+                    plan.plan_id,
+                    stopped="batch_failed",
+                    error=f"{type(exc).__name__}: {exc}",
+                )
             )
     return tuple(results)
 
