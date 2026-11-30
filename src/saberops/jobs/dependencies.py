@@ -109,21 +109,48 @@ def _walk(start: str, target: str, db: Any, *, seen: set[str]) -> None:
 
 
 def run_is_accepted(db: Any, run_id: str) -> bool:
-    """True iff the run carries an ``AcceptEngine`` ``run_accepted`` event.
+    """True iff the run carries a live ``AcceptEngine`` acceptance.
 
     Runtime state is project-local while jobs live in the owner DB, so the
     event may live in the run's own project store rather than in ``db``.  The
     scheduler's store is always checked first; anything unresolvable is *not*
     accepted, so a dependant stays parked instead of starting early on missing
     evidence.
+
+    An ``accept_undone`` event newer than the acceptance for the same candidate
+    un-accepts it: a whole-batch undo (ADR-0127) restores the target and every
+    member must stop reading as landed.  A later manual re-acceptance is a new
+    ``run_accepted`` and wins again.
     """
     for candidate in _run_databases(db, run_id):
         try:
-            events = candidate.get_events_by_type(run_id, "run_accepted")
+            events = candidate.get_complete_events_for_run(run_id)
         except Exception:
             continue
-        if events:
-            return True
+        last_accepted: tuple[int, str | None] | None = None
+        undone_after: dict[str | None, int] = {}
+        for event in events:
+            payload = event.payload if isinstance(event.payload, dict) else {}
+            candidate_sha = payload.get("candidate_sha")
+            sha = candidate_sha if isinstance(candidate_sha, str) else None
+            if event.event_type == "run_accepted":
+                last_accepted = (int(event.id), sha)
+            elif event.event_type == "accept_undone":
+                undone_after[sha] = max(
+                    undone_after.get(sha, 0), int(event.id)
+                )
+        if last_accepted is None:
+            continue
+        accepted_id, accepted_sha = last_accepted
+        newer = [
+            event_id
+            for sha, event_id in undone_after.items()
+            if event_id > accepted_id
+            and (sha is None or accepted_sha is None or sha == accepted_sha)
+        ]
+        if newer:
+            continue
+        return True
     return False
 
 

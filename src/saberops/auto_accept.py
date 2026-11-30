@@ -925,6 +925,21 @@ def undo_auto_accept(
             reason="no durable acceptance record exists for this run",
         )
     accepted_id, accepted_payload = accepted
+    via_batch = accepted_payload.get("via_batch")
+    if isinstance(via_batch, str) and via_batch:
+        # ADR-0127: a batch is one commit on the target.  A member cannot be
+        # lifted out of the middle of the landed history, so the refusal names
+        # the whole-batch action instead of pretending otherwise.
+        return AutoAcceptUndo(
+            run_id=run_id,
+            undone=False,
+            reason=(
+                f"run {run_id} landed as part of batch {via_batch}; undo the "
+                f"whole batch with `orch batch undo {via_batch}` -- one member "
+                "cannot be removed from the middle of a landed batch"
+            ),
+            candidate_sha=str(accepted_payload.get("candidate_sha") or "") or None,
+        )
     automatic = accepted_payload.get("automatic")
     if not isinstance(automatic, dict):
         return AutoAcceptUndo(

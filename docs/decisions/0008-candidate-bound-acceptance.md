@@ -1,7 +1,9 @@
 # ADR-0008: Acceptance and review evidence bind to the candidate commit
 
 - **Status:** Accepted; implemented by Phase 1 lanes C10 and F15; rule 4
-  amended by [ADR-0116](0116-a-refreshed-identical-change-keeps-its-review.md)
+  amended by [ADR-0116](0116-a-refreshed-identical-change-keeps-its-review.md);
+  rule 2 supplemented by
+  [ADR-0127](0127-reviewed-lanes-land-as-one-batch.md) (derived batch verdict)
 - **Date:** 2026-11-19
 - **Decider:** Saber (owner), Phase 1 plan lanes C10 and F15
 - **Related:** [ADR-0001](0001-saberops-engine-mcp-first.md) invariant 3,
@@ -40,6 +42,20 @@ therefore able to qualify a different tree for the owner's acceptance.
    review, or a changed review policy still means a fresh review.
 5. **The existing acceptance checks stay:** the target-base check, the final
    compare-and-swap, owner-only acceptance and the recorded evidence.
+6. **A batch's derived verdict binds to the combined commit, not to a member.**
+   **Supplemented by [ADR-0127](0127-reviewed-lanes-land-as-one-batch.md)
+   (owner, 2026-11-29):** acceptance of a batch of reviewed lanes needs evidence
+   bound to the exact combined commit. That evidence is a derived verdict
+   recorded as a `review_session_batch` event plus a review row whose
+   `candidate_sha` is the combined commit, stating `derived: true` and the member
+   review ids. It is the deterministic conjunction of the members' own
+   candidate-linked reviews (dispatch, carried, or a grouped-session verdict); no
+   reviewer model call happens, no dispatch row is written, and it can only
+   preserve an approval each member already earned. A member with no substantive
+   bound review, or a rejected member, blocks the batch. Rule 2 is unchanged for
+   every other path: a review of commit A never qualifies a different candidate
+   B unless B has its own bound record (dispatched, carried, or derived by this
+   rule).
 
 ## 4. Owner answer: automatic acceptance of a local commit (2026-11-19)
 

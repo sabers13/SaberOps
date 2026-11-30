@@ -19,8 +19,11 @@ Three provenances can bind a review to a candidate:
     rebuilt the identical change (ADR-0116).  A rejected change never carries.
 ``session``
     A ``review_session_verdict`` event naming this exact candidate, written by
-    a grouped review session (ADR-0126).  The session tree is what the reviewer
-    read; the verdict is still bound to the member's own candidate commit.
+    a grouped review session (ADR-0126), or the batch's derived verdict for the
+    combined commit (ADR-0127).  A batch verdict is the deterministic
+    conjunction of its members' candidate-linked reviews; it records a
+    ``review_session_batch`` event and a review row bound to the combined SHA,
+    and never a dispatch row, because no reviewer model call happened.
 
 The module is read-only.  It writes no event, review or dispatch row, and it
 never treats an unbound older review as approval: an older review is returned
@@ -32,13 +35,18 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
-from saberops.models import DispatchStage, ReviewResult
+from saberops.models import DispatchStage, ReviewResult, ReviewVerdict
 
 if TYPE_CHECKING:
     from saberops.db import Database
 
 #: How a review came to bind the candidate it covers.
 ReviewProvenance = Literal["dispatch", "carried", "session"]
+
+#: Durable event carrying one derived batch verdict for the combined commit.
+#: One event means one deterministic derivation over the members' bound
+#: reviews, never a second reviewer call (ADR-0127).
+DERIVED_BATCH_REVIEW_EVENT = "review_session_batch"
 
 
 @dataclass(frozen=True)
@@ -53,7 +61,8 @@ class BoundReview:
     * ``carried``: ``(source_review_id, source_run_id)`` from the
       ``review_carried`` event.
     * ``session``: ``(session_id, dispatch_evidence_id)`` from the
-      ``review_session_verdict`` event (ADR-0126).
+      ``review_session_verdict`` event (ADR-0126), or the batch id from the
+      ``review_session_batch`` derived verdict (ADR-0127).
     """
 
     review: ReviewResult
@@ -83,6 +92,70 @@ class CandidateReviewBinding:
     def latest_bound(self) -> BoundReview | None:
         """The newest review bound to the candidate, or ``None``."""
         return self.bound_reviews[-1] if self.bound_reviews else None
+
+
+@dataclass(frozen=True)
+class DerivedBatchReview:
+    """One derived batch verdict plus the member reviews it was built from."""
+
+    review: ReviewResult
+    batch_id: str
+    candidate_sha: str
+    member_review_ids: tuple[str, ...]
+    member_run_ids: tuple[str, ...]
+    session_id: str | None = None
+
+
+def derived_batch_reviews(db: Database, run_id: str) -> list[DerivedBatchReview]:
+    """Return every readable derived batch verdict recorded on ``run_id``.
+
+    A malformed record is skipped, never treated as an approval.
+    """
+    derived: list[DerivedBatchReview] = []
+    for event in db.get_events_by_type(run_id, DERIVED_BATCH_REVIEW_EVENT):
+        payload = event.payload if isinstance(event.payload, dict) else {}
+        try:
+            review = ReviewResult(
+                id=str(payload["review_id"]),
+                run_id=run_id,
+                provider=str(payload.get("provider") or ""),
+                model=str(payload.get("model") or ""),
+                verdict=ReviewVerdict(str(payload["verdict"])),
+                summary=str(payload.get("summary") or ""),
+                details=str(payload.get("details") or ""),
+                created_at=str(payload.get("created_at") or event.created_at),
+            )
+            derived.append(
+                DerivedBatchReview(
+                    review=review,
+                    batch_id=str(payload["batch_id"]),
+                    candidate_sha=str(payload["candidate_sha"]),
+                    member_review_ids=tuple(
+                        str(item) for item in payload.get("member_review_ids", ())
+                    ),
+                    member_run_ids=tuple(
+                        str(item) for item in payload.get("member_run_ids", ())
+                    ),
+                    session_id=(
+                        str(payload["session_id"])
+                        if payload.get("session_id") is not None
+                        else None
+                    ),
+                )
+            )
+        except (KeyError, ValueError, TypeError):
+            continue
+    return derived
+
+
+def derived_batch_review_for(
+    db: Database, run_id: str, candidate_sha: str
+) -> DerivedBatchReview | None:
+    """The newest derived batch verdict that names exactly ``candidate_sha``."""
+    for derived in reversed(derived_batch_reviews(db, run_id)):
+        if derived.candidate_sha == candidate_sha:
+            return derived
+    return None
 
 
 def candidate_review_binding(
@@ -150,6 +223,19 @@ def candidate_review_binding(
                         session_verdict.session_id,
                         session_verdict.dispatch_evidence_id,
                     ),
+                )
+            )
+    if not bound:
+        # ADR-0127: a landed batch's derived verdict covers exactly the
+        # combined commit.  It is the deterministic conjunction of the
+        # members' bound reviews, so no second reviewer call happened.
+        derived_batch = derived_batch_review_for(db, run_id, candidate_sha)
+        if derived_batch is not None:
+            bound.append(
+                BoundReview(
+                    review=derived_batch.review,
+                    provenance="session",
+                    source_ids=(derived_batch.batch_id,),
                 )
             )
     completed_ids = {item.review.id for item in bound}

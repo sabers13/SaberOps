@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +29,19 @@ from saberops.mcp.tools import (
     ServerContext,
     build_default_registry,
 )
-from saberops.models import DispatchStage, Run, RunStatus, Tier
+from saberops.models import (
+    Attempt,
+    AttemptStatus,
+    DispatchEvidence,
+    DispatchReason,
+    DispatchRole,
+    DispatchStage,
+    ReviewResult,
+    ReviewVerdict,
+    Run,
+    RunStatus,
+    Tier,
+)
 from saberops.observability.run_report import build_run_report
 from saberops.review_binding import bound_review, candidate_review_binding
 from saberops.review_carry import candidate_patch_id, carried_review_for
@@ -1780,3 +1793,608 @@ def test_batch_cli_default_reviews_each_lane_on_its_own_run(
     assert payload["session"] is None
     assert [result["via"] for result in payload["results"]] == ["solo"] * 3
     assert {result["reason"] for result in payload["results"]} == {"grouped_review_off"}
+# --- batch gate and acceptance (R4) ---
+# ---------------------------------------------------------------------------
+
+_BATCH_CREATED = "2026-11-29T12:00:00+00:00"
+
+
+def _batch_review(
+    db: Any, run_id: str, candidate: str, name: str
+) -> str:
+    """Record one dispatch-bound substantive review for a member run."""
+    review_id = f"rev_{name}"
+    db.create_review(
+        ReviewResult(
+            id=review_id,
+            run_id=run_id,
+            provider="fake",
+            model="fake-reviewer",
+            verdict=ReviewVerdict.PASS,
+            summary=f"approved {name}",
+            created_at=_BATCH_CREATED,
+        )
+    )
+    db.create_dispatch_evidence(
+        DispatchEvidence(
+            id=f"dispatch_{name}",
+            run_id=run_id,
+            association_id=review_id,
+            review_id=review_id,
+            stage=DispatchStage.REVIEW,
+            role=DispatchRole.CHECK,
+            tier=Tier.T1,
+            dispatch_reason=DispatchReason.INDEPENDENT_REVIEW,
+            requested_provider="fake",
+            requested_model="fake-reviewer",
+            candidate_sha=candidate,
+            started_at=_BATCH_CREATED,
+            completed_at=_BATCH_CREATED,
+        )
+    )
+    return review_id
+
+
+def _batch_carried_review(
+    db: Any, run_id: str, candidate: str, base: str, name: str
+) -> str:
+    """Record a carried review (ADR-0116) instead of a fresh dispatch."""
+    review_id = f"rev_carried_{name}"
+    db.record_event(
+        run_id,
+        "review_carried",
+        payload={
+            "review_id": review_id,
+            "verdict": ReviewVerdict.PASS.value,
+            "provider": "fake",
+            "model": "fake-reviewer",
+            "summary": f"carried approval for {name}",
+            "details": "identical change rebuilt by a refresh",
+            "created_at": _BATCH_CREATED,
+            "source_review_id": f"rev_source_{name}",
+            "source_run_id": f"run_source_{name}",
+            "source_candidate_sha": candidate,
+            "source_base_sha": base,
+            "candidate_sha": candidate,
+            "base_sha": base,
+            "patch_id": "0" * 40,
+        },
+    )
+    return review_id
+
+
+def _batch_member_run(
+    db: Any,
+    repo: Path,
+    base: str,
+    name: str,
+    candidate: str,
+    *,
+    review: str = "dispatch",
+) -> str:
+    """Create one completed lane run with its attempt and review evidence."""
+    run_id = f"run_{name}"
+    db.create_run(
+        Run(
+            id=run_id,
+            task=f"lane {name}",
+            target_repo=str(repo),
+            base_commit=base,
+            tier=Tier.T1,
+            training_allowed=True,
+            gate_command="true",
+            status=RunStatus.COMPLETED,
+            created_at=_BATCH_CREATED,
+            completed_at=_BATCH_CREATED,
+            config_json=json.dumps(
+                {
+                    "task": f"lane {name}",
+                    "target_repo": str(repo),
+                    "gate_command": "true",
+                    "gate_enabled": True,
+                    "review_disabled": False,
+                    "review_enabled": True,
+                }
+            ),
+        )
+    )
+    db.create_attempt(
+        Attempt(
+            id=f"attempt_{name}",
+            run_id=run_id,
+            attempt_number=1,
+            provider="fake",
+            model="fake-worker",
+            worktree_path=str(repo),
+            branch_name=f"lane-{name}",
+            status=AttemptStatus.SUCCESS,
+            commit_sha=candidate,
+            created_at=_BATCH_CREATED,
+            completed_at=_BATCH_CREATED,
+            base_sha=base,
+        )
+    )
+    if review == "dispatch":
+        _batch_review(db, run_id, candidate, name)
+    elif review == "carried":
+        _batch_carried_review(db, run_id, candidate, base, name)
+    return run_id
+
+
+def _batch_fixture(
+    tmp_path: Path,
+    *,
+    reviews: tuple[str, str, str] = ("dispatch", "dispatch", "dispatch"),
+) -> tuple[Path, str, Any, Any, list[tuple[str, str, str]]]:
+    """Three disjoint lane candidates, stacked into one batch."""
+    from saberops.db import Database
+    from saberops.merge_queue import create_batch, stack_batch
+
+    repo, base = create_toy_repo(tmp_path)
+    db = Database(tmp_path / "owner.db")
+    members: list[tuple[str, str, str]] = []
+    for index, review_kind in enumerate(reviews):
+        sha = _batch_lane(
+            repo, base, f"lane-{index}", f"file{index}.txt", f"lane {index}\n"
+        )
+        run_id = _batch_member_run(
+            db, repo, base, f"lane{index}", sha, review=review_kind
+        )
+        members.append((f"L{index + 1}", run_id, sha))
+    batch = create_batch(
+        db,
+        project_id="toy-project",
+        target_repo=repo,
+        target_branch="main",
+        base_sha=base,
+        members=_batch_members(*members),
+        now=datetime(2026, 11, 29, 12, 0, tzinfo=UTC),
+    )
+    stacked = stack_batch(db, batch.batch_id)
+    assert stacked.ok, stacked.notes
+    assert stacked.combined_sha is not None
+    return repo, base, db, stacked.batch, members
+
+
+def _fake_stack_gate(
+    monkeypatch: pytest.MonkeyPatch, *, passed: bool = True
+) -> list[Any]:
+    """Replace the real gate command with a receipt-producing fake."""
+    from saberops.gate_runner import GateReceipt, GateRunner, GateScratchBackend
+    from saberops.models import GateScratchMode
+
+    calls: list[Any] = []
+
+    def fake_run(
+        self: Any,
+        request: Any,
+        *,
+        post_gate_sha_resolver: Any = None,
+        disk_guard: Any = None,
+    ) -> Any:
+        _ = (self, disk_guard)
+        calls.append(request)
+        sha, clean = (
+            post_gate_sha_resolver()
+            if post_gate_sha_resolver is not None
+            else (request.candidate_sha, True)
+        )
+        return GateReceipt(
+            requested_scratch_mode=GateScratchMode.DISK,
+            actual_scratch_backend=GateScratchBackend.DISK,
+            fallback_reason=None,
+            scratch_path="",
+            candidate_sha=request.candidate_sha,
+            post_gate_candidate_sha=sha,
+            post_gate_worktree_clean=clean,
+            gate_command=request.gate_command,
+            exit_code=0 if passed else 1,
+            start_timestamp=_BATCH_CREATED,
+            end_timestamp=_BATCH_CREATED,
+            duration_seconds=0.0,
+            log_path="",
+            log_digest="",
+            stdout_excerpt="",
+            stderr_excerpt="" if passed else "fake stack gate failure",
+            timed_out=False,
+        )
+
+    monkeypatch.setattr(GateRunner, "run", fake_run)
+    return calls
+
+
+def _count_cas(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str, str]]:
+    """Count target compare-and-swaps while delegating to the real one."""
+    real = GitManager.compare_and_swap_ref
+    calls: list[tuple[str, str, str]] = []
+
+    def counting(
+        repo_path: Path | str,
+        ref: str,
+        *,
+        expected_old_sha: str,
+        new_target_sha: str,
+    ) -> str:
+        calls.append((ref, expected_old_sha, new_target_sha))
+        return real(
+            repo_path,
+            ref,
+            expected_old_sha=expected_old_sha,
+            new_target_sha=new_target_sha,
+        )
+
+    monkeypatch.setattr(GitManager, "compare_and_swap_ref", counting)
+    return calls
+
+
+def test_batch_accept_gates_once_and_lands_with_one_cas(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Closest: ``test_batch_stacks_disjoint_lanes_and_drops_a_conflict``.
+
+    That test proves deterministic stacking but stops before any run row, gate,
+    review or acceptance, so it has no combined run to accept.  The closest
+    acceptance test (``test_receipt_bound_fast_forward_skips_the_duplicate_gate``)
+    is per-lane and has no batch.  This drives R4 end to end: a derived batch
+    verdict with no dispatch, one stack gate, one CAS, and the engine's
+    receipt-bound skip.
+    """
+    from saberops.merge_queue import (
+        BatchStatus,
+        MemberStatus,
+        accept_batch,
+        batch_members,
+        get_batch,
+    )
+    from saberops.review_binding import bound_review
+
+    repo, base, db, batch, members = _batch_fixture(tmp_path)
+    gate_calls = _fake_stack_gate(monkeypatch, passed=True)
+    cas_calls = _count_cas(monkeypatch)
+
+    result = accept_batch(db, batch.batch_id)
+
+    assert result.accepted is True, result.error
+    assert result.gate_passed is True
+    assert result.receipt_digest
+    assert len(gate_calls) == 1
+    assert gate_calls[0].candidate_sha == batch.combined_sha
+    assert gate_calls[0].base_sha == base
+    assert cas_calls == [("refs/heads/main", base, batch.combined_sha)]
+    assert GitManager.get_head_commit(repo) == batch.combined_sha
+
+    stored = get_batch(db, batch.batch_id)
+    assert stored is not None
+    assert stored.status == BatchStatus.LANDED
+    assert stored.gate_receipt_digest
+    assert {member.status for member in batch_members(db, batch.batch_id)} == {
+        MemberStatus.LANDED
+    }
+
+    batch_run = stored.batch_run_id
+    assert batch_run is not None
+    receipts = db.get_events_by_type(batch_run, "full_gate_receipt")
+    assert len(receipts) == 1
+    assert receipts[0].payload is not None
+    assert receipts[0].payload["receipt_digest"] == stored.gate_receipt_digest
+    skipped = db.get_events_by_type(batch_run, "post_integration_gate_skipped")
+    assert len(skipped) == 1
+    assert skipped[0].payload is not None
+    assert skipped[0].payload["reason"] == "receipt-bound-fast-forward"
+
+    # The derived batch verdict is bound to the combined SHA and no reviewer
+    # was dispatched for the batch: one review row, zero dispatch rows.
+    bound = bound_review(db, batch_run, batch.combined_sha)
+    assert bound is not None
+    assert bound.provenance == "session"
+    assert bound.review.verdict == ReviewVerdict.PASS
+    assert db.get_dispatch_evidence_for_run(batch_run) == []
+    derived_events = db.get_events_by_type(batch_run, "review_session_batch")
+    assert len(derived_events) == 1
+    assert derived_events[0].payload is not None
+    assert derived_events[0].payload["derived"] is True
+    assert len(derived_events[0].payload["member_review_ids"]) == 3
+
+    batch_accepted = db.get_events_by_type(batch_run, "run_accepted")
+    assert len(batch_accepted) == 1
+    for _lane, run_id, candidate in members:
+        member_events = db.get_events_by_type(run_id, "run_accepted")
+        assert len(member_events) == 1
+        assert member_events[0].payload is not None
+        assert member_events[0].payload["candidate_sha"] == candidate
+        assert member_events[0].payload["via_batch"] == batch.batch_id
+
+    # The target is one commit: the stacker's combined commit with every member
+    # as an ancestor, not three separate lane commits.
+    assert GitManager.is_ancestor(repo, members[0][2], batch.combined_sha)
+
+
+def test_batch_gate_failure_leaves_the_target_at_base(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Closest: ``test_acceptance_blocks_a_tampered_conftest_and_rolls_back``.
+
+    That test proves a failed per-lane gate is rolled back to the base with no
+    acceptance record.  It has no batch, stack gate or member records, so it
+    cannot assert what R4 adds: a failing stack gate moves nothing and leaves
+    every member and the batch unaccepted at the batch base.
+    """
+    from saberops.merge_queue import (
+        BatchStatus,
+        MemberStatus,
+        accept_batch,
+        batch_events,
+        batch_members,
+        get_batch,
+    )
+
+    repo, base, db, batch, members = _batch_fixture(tmp_path)
+    gate_calls = _fake_stack_gate(monkeypatch, passed=False)
+    cas_calls = _count_cas(monkeypatch)
+
+    result = accept_batch(db, batch.batch_id)
+
+    assert result.accepted is False
+    assert result.error is not None and "failed" in result.error
+    assert len(gate_calls) == 1
+    assert cas_calls == []
+    assert GitManager.get_head_commit(repo) == base
+    stored = get_batch(db, batch.batch_id)
+    assert stored is not None
+    assert stored.status == BatchStatus.GATE_FAILED
+    assert {member.status for member in batch_members(db, batch.batch_id)} == {
+        MemberStatus.STACKED
+    }
+    assert stored.batch_run_id is not None
+    assert db.get_events_by_type(stored.batch_run_id, "run_accepted") == []
+    for _lane, run_id, _candidate in members:
+        assert db.get_events_by_type(run_id, "run_accepted") == []
+    failures = batch_events(db, batch.batch_id)
+    assert any(event.kind == "batch_gate_failed" for event in failures)
+
+
+def test_batch_accept_resumes_when_the_combined_commit_is_already_installed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Closest: ``test_repeat_accept_after_durable_integration_reports_success``.
+
+    That test proves a repeat accept of an already-recorded integration is
+    idempotent; it never reaches the engine's ``already_installed`` branch
+    (HEAD at the candidate with no acceptance record), which is the crash
+    window between the CAS and the acceptance event.  A batch adds member
+    acceptance records after that window, so this resumes and finishes them.
+    """
+    from saberops.merge_queue import (
+        BatchStatus,
+        accept_batch,
+        gate_batch,
+        get_batch,
+    )
+
+    repo, base, db, batch, members = _batch_fixture(tmp_path)
+    gate_calls = _fake_stack_gate(monkeypatch, passed=True)
+    gated = gate_batch(db, batch.batch_id)
+    assert gated.passed and gated.receipt_digest
+    assert len(gate_calls) == 1
+
+    # Simulate a crash after the CAS but before the acceptance event.
+    GitManager.compare_and_swap_ref(
+        repo,
+        "refs/heads/main",
+        expected_old_sha=base,
+        new_target_sha=batch.combined_sha,
+    )
+    GitManager.sync_index_worktree(repo)
+    assert GitManager.get_head_commit(repo) == batch.combined_sha
+    reused = get_batch(db, batch.batch_id)
+    assert reused is not None
+    assert db.get_events_by_type(reused.batch_run_id or "", "run_accepted") == []
+
+    resumed = accept_batch(db, batch.batch_id)
+
+    assert resumed.accepted is True, resumed.error
+    assert len(gate_calls) == 1  # the recorded receipt was reused, no second gate
+    stored = get_batch(db, batch.batch_id)
+    assert stored is not None
+    assert stored.status == BatchStatus.LANDED
+    assert GitManager.get_head_commit(repo) == batch.combined_sha
+    for _lane, run_id, _candidate in members:
+        events = db.get_events_by_type(run_id, "run_accepted")
+        assert len(events) == 1
+        assert events[0].payload is not None
+        assert events[0].payload["via_batch"] == batch.batch_id
+
+
+def test_batch_undo_is_whole_batch_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Closest: ``test_auto_accept_undo_restores_base_and_keeps_candidate``.
+
+    That test undoes one automatic per-lane acceptance.  A landed batch is one
+    commit on the target, so R4 adds a different rule: only the whole batch can
+    be undone, every member acceptance is marked undone, and a per-member undo
+    is refused with the batch named.
+    """
+    from saberops.auto_accept import undo_auto_accept
+    from saberops.merge_queue import (
+        BatchStatus,
+        MemberStatus,
+        accept_batch,
+        batch_members,
+        get_batch,
+        undo_batch,
+    )
+
+    repo, base, db, batch, members = _batch_fixture(tmp_path)
+    _fake_stack_gate(monkeypatch, passed=True)
+    landed = accept_batch(db, batch.batch_id)
+    assert landed.accepted is True, landed.error
+    assert GitManager.get_head_commit(repo) == batch.combined_sha
+
+    # A member cannot be lifted out of the landed history.
+    refused = undo_auto_accept(db=db, run_id=members[1][1])
+    assert refused.undone is False
+    assert batch.batch_id in refused.reason
+    assert "orch batch undo" in refused.reason
+    assert GitManager.get_head_commit(repo) == batch.combined_sha
+
+    undone = undo_batch(db, batch.batch_id)
+
+    assert undone.undone is True, undone.reason
+    assert undone.restored_sha == base
+    assert GitManager.get_head_commit(repo) == base
+    assert GitManager.get_ref_commit(repo, f"merge/{batch.batch_id}") == batch.combined_sha
+    stored = get_batch(db, batch.batch_id)
+    assert stored is not None
+    assert stored.status == BatchStatus.UNDONE
+    assert {member.status for member in batch_members(db, batch.batch_id)} == {
+        MemberStatus.UNDONE
+    }
+    from saberops.jobs.dependencies import run_is_accepted
+
+    for _lane, run_id, candidate in members:
+        events = db.get_events_by_type(run_id, "accept_undone")
+        assert len(events) == 1
+        assert events[0].payload is not None
+        assert events[0].payload["candidate_sha"] == candidate
+        assert events[0].payload["restored_sha"] == base
+        assert run_is_accepted(db, run_id) is False
+
+
+def test_batch_accept_refuses_a_member_without_a_bound_review(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Closest: ``test_r0b_required_review_missing_blocks_accept``.
+
+    That test proves a per-lane candidate with no review is refused.  A batch
+    derives its verdict from its members instead of making a second call, so it
+    must refuse when one member cannot supply its own bound review -- and accept
+    that member again when the review is a carried one (ADR-0116/ADR-0127).
+    """
+    from saberops.merge_queue import accept_batch, get_batch
+    from saberops.review_binding import bound_review
+
+    repo, base, db, batch, members = _batch_fixture(
+        tmp_path, reviews=("dispatch", "none", "dispatch")
+    )
+    gate_calls = _fake_stack_gate(monkeypatch, passed=True)
+    cas_calls = _count_cas(monkeypatch)
+
+    refused = accept_batch(db, batch.batch_id)
+
+    assert refused.accepted is False
+    assert refused.error is not None
+    assert "no candidate-linked review" in refused.error
+    assert gate_calls == []
+    assert cas_calls == []
+    assert GitManager.get_head_commit(repo) == base
+
+    # A carried review is a legitimate member review (ADR-0116 as accepted).
+    _lane, run_id, candidate = members[1]
+    _batch_carried_review(db, run_id, candidate, base, "carried-lane")
+    accepted = accept_batch(db, batch.batch_id)
+    assert accepted.accepted is True, accepted.error
+    stored = get_batch(db, batch.batch_id)
+    assert stored is not None and stored.batch_run_id is not None
+    bound = bound_review(db, stored.batch_run_id, batch.combined_sha)
+    assert bound is not None
+    assert bound.provenance == "session"
+
+
+def test_batch_accept_refuses_a_rejected_member(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Closest: ``test_r0b1_prior_acceptance_restored_base_stays_eligible``.
+
+    That per-lane test separates "reviewed and acceptable" from "the owner
+    rejected this candidate".  Here the rejection is on a stacked member: the
+    derived batch verdict must not let a rejected lane land through the batch
+    (H67), even though its review row still exists.
+    """
+    from saberops.merge_queue import accept_batch
+
+    repo, base, db, batch, members = _batch_fixture(tmp_path)
+    _fake_stack_gate(monkeypatch, passed=True)
+    _lane, run_id, candidate = members[2]
+    db.record_event(
+        run_id, "candidate_rejected", payload={"candidate_sha": candidate}
+    )
+    cas_calls = _count_cas(monkeypatch)
+
+    result = accept_batch(db, batch.batch_id)
+
+    assert result.accepted is False
+    assert result.error is not None and "rejected" in result.error
+    assert cas_calls == []
+    assert GitManager.get_head_commit(repo) == base
+
+
+def test_batch_cli_lists_shows_accepts_and_rejects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Closest: ``test_batch_cli_creates_and_stacks_an_explicit_batch``.
+
+    That CLI test stops at stacking.  It has no review evidence or batch run,
+    so extending it would mix five verbs and a fake gate into one scenario;
+    this drives the new owner surface against a stacked batch instead.
+    """
+    from saberops.merge_queue import BatchStatus
+
+    repo, base, db, batch, _members = _batch_fixture(tmp_path)
+    _fake_stack_gate(monkeypatch, passed=True)
+    db_arg = str(db.db_path)
+
+    show_code = cli_main(["batch", "show", batch.batch_id, "--db", db_arg, "--json"])
+    shown = json.loads(capsys.readouterr().out)
+    assert show_code == 0
+    assert shown["ok"] is True
+    assert len(shown["members"]) == 3
+    assert shown["review"] is None  # review is derived at accept time
+
+    list_code = cli_main(["batch", "list", "--db", db_arg, "--json"])
+    listed = json.loads(capsys.readouterr().out)
+    assert list_code == 0
+    assert [item["batch_id"] for item in listed["batches"]] == [batch.batch_id]
+
+    accept_code = cli_main(["batch", "accept", batch.batch_id, "--db", db_arg, "--json"])
+    accepted = json.loads(capsys.readouterr().out)
+    assert accept_code == 0
+    assert accepted["ok"] is True
+    assert accepted["batch"]["status"] == BatchStatus.LANDED.value
+    assert GitManager.get_head_commit(repo) == batch.combined_sha
+
+    undo_code = cli_main(["batch", "undo", batch.batch_id, "--db", db_arg, "--json"])
+    undone = json.loads(capsys.readouterr().out)
+    assert undo_code == 0
+    assert undone["ok"] is True
+    assert undone["batch"]["status"] == BatchStatus.UNDONE.value
+    assert GitManager.get_head_commit(repo) == base
+
+    from saberops.merge_queue import create_batch
+
+    rejected_batch = create_batch(
+        db,
+        project_id="toy-project",
+        target_repo=repo,
+        target_branch="main",
+        base_sha=base,
+        members=_batch_members(*_members),
+        now=datetime(2026, 11, 29, 13, 0, tzinfo=UTC),
+    )
+    reject_code = cli_main(
+        [
+            "batch",
+            "reject",
+            rejected_batch.batch_id,
+            "--note",
+            "not needed",
+            "--db",
+            db_arg,
+            "--json",
+        ]
+    )
+    rejected = json.loads(capsys.readouterr().out)
+    assert reject_code == 0
+    assert rejected["ok"] is True
+    assert rejected["batch"]["status"] == BatchStatus.ABANDONED.value
+    assert GitManager.get_head_commit(repo) == base

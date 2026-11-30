@@ -231,8 +231,25 @@ commit on the private `merge/<batch_id>` branch without resolving a single
 conflict: a conflicting lane is dropped with the paths git named, and a lane
 that edits a protected gate definition blocks the whole batch as an owner
 question instead of landing. Stacking is deterministic — recomputing the same
-members reproduces the same commit or abandons the batch — and it runs no gate,
-accepts nothing, moves no target branch and pushes nothing.
+members reproduces the same commit or abandons the batch.
+
+`orch batch list|show|accept|reject|undo` complete the surface, and grouped
+review stays off by default (`review_session_max_lanes` = 1): batching happens
+only through these explicit owner verbs.
+`orch batch accept BATCH_ID` derives the batch verdict from every member's own
+candidate-linked review (dispatch, carried under ADR-0116, or a grouped-session
+verdict when one exists — never a second reviewer call), runs the stack gate
+once on the combined commit, records its ADR-0010 receipt, and lands the whole
+set with one compare-and-swap that skips the duplicate post-integration gate.
+A member with no substantive bound review, a rejected candidate, an undelivered
+steering note, a stale base or a changed candidate blocks the batch before any
+gate; it is never landed through the batch. Member `run_accepted` records are
+written after the batch acceptance is durable. `orch batch reject` abandons the
+batch and leaves every candidate ready; `orch batch undo` restores the target to
+the batch base and marks every member undone — a single member cannot be lifted
+out of the middle of a landed batch, and `orch accept --undo` on a member refuses
+with that reason. `orch accept` on the batch's combined run refuses and points
+at the batch verbs.
 
 `orch batch review BATCH_ID` runs one grouped review session over a stacked
 batch's combined tree (or, with `--member RUN_ID[:LANE_ID] ... --repo . --base

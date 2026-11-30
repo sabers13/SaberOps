@@ -1241,7 +1241,7 @@ def build_parser() -> argparse.ArgumentParser:
     plan_file_auto_refresh.add_argument("--json", action="store_true", help="JSON output")
     batch_parser = subparsers.add_parser(
         "batch",
-        help="Stack several reviewed lanes into one combined candidate (no gate, no accept).",
+        help="Stack, gate and land several reviewed lanes as one batch.",
     )
     batch_sub = batch_parser.add_subparsers(dest="batch_command", required=True)
     batch_create = batch_sub.add_parser(
@@ -1349,6 +1349,42 @@ def build_parser() -> argparse.ArgumentParser:
         help="Persist the maximum lanes one grouped review session may cover (1..4).",
     )
     batch_configure.add_argument("--json", action="store_true", help="JSON output")
+    batch_list = batch_sub.add_parser(
+        "list", help="List recorded batches, newest first."
+    )
+    batch_list.add_argument("--project", type=str, default=None, help="Only this project id.")
+    batch_list.add_argument("--limit", type=int, default=50, help="Maximum batches to show.")
+    batch_list.add_argument("--db", type=str, default=None, help="Path to SQLite database.")
+    batch_list.add_argument("--json", action="store_true", help="JSON output")
+    batch_show = batch_sub.add_parser(
+        "show", help="Show one batch's members, derived review, receipt and events."
+    )
+    batch_show.add_argument("batch_id", type=str, help="Batch identifier.")
+    batch_show.add_argument("--db", type=str, default=None, help="Path to SQLite database.")
+    batch_show.add_argument("--json", action="store_true", help="JSON output")
+    batch_accept = batch_sub.add_parser(
+        "accept",
+        help="Gate the combined commit once and land the whole batch (owner only).",
+    )
+    batch_accept.add_argument("batch_id", type=str, help="Batch identifier.")
+    batch_accept.add_argument(
+        "--gate-timeout", type=float, default=None, help="Override the gate timeout."
+    )
+    batch_accept.add_argument("--db", type=str, default=None, help="Path to SQLite database.")
+    batch_accept.add_argument("--json", action="store_true", help="JSON output")
+    batch_reject = batch_sub.add_parser(
+        "reject", help="Abandon a batch; every member stays candidate-ready."
+    )
+    batch_reject.add_argument("batch_id", type=str, help="Batch identifier.")
+    batch_reject.add_argument("--note", type=str, default=None, help="Why the batch was rejected.")
+    batch_reject.add_argument("--db", type=str, default=None, help="Path to SQLite database.")
+    batch_reject.add_argument("--json", action="store_true", help="JSON output")
+    batch_undo = batch_sub.add_parser(
+        "undo", help="Restore the target to the batch base; whole batch only."
+    )
+    batch_undo.add_argument("batch_id", type=str, help="Batch identifier.")
+    batch_undo.add_argument("--db", type=str, default=None, help="Path to SQLite database.")
+    batch_undo.add_argument("--json", action="store_true", help="JSON output")
     handoff_parser = subparsers.add_parser(
         "handoff", help="Deprecated alias of `orch status <run-id>`; shows the latest handoff."
     )
@@ -3804,20 +3840,48 @@ def handle_review(args: argparse.Namespace) -> int:
 def handle_accept(args: argparse.Namespace) -> int:
     """Handle `orch accept <run-id>` command."""
     if getattr(args, "undo", False):
+        from saberops.merge_queue import get_batch_for_run, undo_batch
+
+        batch_db = db_for_run(args, args.run_id)
+        batch = get_batch_for_run(batch_db, args.run_id)
+        if batch is not None:
+            undo = undo_batch(batch_db, batch.batch_id)
+            if not undo.undone:
+                print(f"[!] Undo refused: {undo.reason}", file=sys.stderr)
+                return 1
+            print("─" * 60)
+            print("BATCH UNDONE")
+            print(f"Target branch : {undo.final_branch}")
+            print(f"Restored SHA  : {undo.restored_sha}")
+            print(f"Kept branch   : {undo.kept_branch}")
+            print(f"Detail        : {undo.reason}")
+            return 0
         from saberops.auto_accept import undo_auto_accept
 
-        undo = undo_auto_accept(db=db_for_run(args, args.run_id), run_id=args.run_id)
-        if not undo.undone:
-            print(f"[!] Undo refused: {undo.reason}", file=sys.stderr)
+        auto_undo = undo_auto_accept(db=db_for_run(args, args.run_id), run_id=args.run_id)
+        if not auto_undo.undone:
+            print(f"[!] Undo refused: {auto_undo.reason}", file=sys.stderr)
             return 1
         print("─" * 60)
         print("AUTO-ACCEPT UNDONE")
-        print(f"Target Repo  : {undo.target_repo}")
-        print(f"Restored SHA : {undo.restored_sha}")
-        print(f"Kept Branch  : {undo.kept_branch or '(none)'}")
-        print(f"Kept SHA     : {undo.candidate_sha}")
-        print(f"Detail       : {undo.reason}")
+        print(f"Target Repo  : {auto_undo.target_repo}")
+        print(f"Restored SHA : {auto_undo.restored_sha}")
+        print(f"Kept Branch  : {auto_undo.kept_branch or '(none)'}")
+        print(f"Kept SHA     : {auto_undo.candidate_sha}")
+        print(f"Detail       : {auto_undo.reason}")
         return 0
+    from saberops.merge_queue import get_batch_for_run
+
+    batch_run_batch = get_batch_for_run(db_for_run(args, args.run_id), args.run_id)
+    if batch_run_batch is not None:
+        print(
+            f"[!] run '{args.run_id}' is the combined commit of batch "
+            f"{batch_run_batch.batch_id}; land or undo the whole batch with "
+            f"`orch batch accept {batch_run_batch.batch_id}` or "
+            f"`orch batch undo {batch_run_batch.batch_id}`",
+            file=sys.stderr,
+        )
+        return 1
     action_id = getattr(args, "action_id", None)
     expected_candidate = getattr(args, "expected_candidate", None)
     if action_id:
@@ -4851,6 +4915,219 @@ def handle_batch_review(args: argparse.Namespace) -> int:
     for error in errors:
         print(f"[!] {error}", file=sys.stderr)
     return 0 if ok else 1
+
+
+def _batch_accept_payload(result: Any) -> dict[str, Any]:
+    """JSON-safe projection of one batch acceptance."""
+    from dataclasses import asdict
+
+    return {
+        "ok": result.accepted,
+        "batch": asdict(result.batch),
+        "members": [asdict(member) for member in result.members],
+        "accepted": result.accepted,
+        "final_sha": result.final_sha,
+        "final_branch": result.final_branch,
+        "gate_passed": result.gate_passed,
+        "receipt_digest": result.receipt_digest,
+        "summary": result.summary,
+        "error": result.error,
+    }
+
+
+def _batch_undo_payload(result: Any) -> dict[str, Any]:
+    """JSON-safe projection of one whole-batch undo."""
+    from dataclasses import asdict
+
+    return {
+        "ok": result.undone,
+        "batch": asdict(result.batch),
+        "members": [asdict(member) for member in result.members],
+        "undone": result.undone,
+        "reason": result.reason,
+        "restored_sha": result.restored_sha,
+        "final_branch": result.final_branch,
+        "kept_branch": result.kept_branch,
+    }
+
+
+def handle_batch_list(args: argparse.Namespace) -> int:
+    """Handle ``orch batch list``: recorded batches, newest first."""
+    from dataclasses import asdict
+
+    from saberops.merge_queue import list_batches
+
+    db = Database(args.db)
+    try:
+        batches = list_batches(
+            db, project_id=args.project, limit=int(args.limit)
+        )
+    except (sqlite3.OperationalError, ValueError) as exc:
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "errors": [str(exc)]}, indent=2, sort_keys=True))
+        else:
+            print(f"[!] {exc}", file=sys.stderr)
+        return 1
+    if getattr(args, "json", False):
+        print(
+            json.dumps(
+                {"ok": True, "batches": [asdict(batch) for batch in batches]},
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 0
+    if not batches:
+        print("no batches recorded")
+        return 0
+    for batch in batches:
+        print(
+            f"{batch.batch_id}  {batch.status.value:<10} "
+            f"base {batch.base_sha[:12]}  {batch.target_branch}  "
+            f"project {batch.project_id}"
+        )
+        if batch.combined_sha:
+            print(f"  combined {batch.combined_sha}")
+    return 0
+
+
+def handle_batch_show(args: argparse.Namespace) -> int:
+    """Handle ``orch batch show``: members, review, receipt and events."""
+    from saberops.merge_queue import batch_projection
+
+    db = Database(args.db)
+    try:
+        projection = batch_projection(db, str(args.batch_id))
+    except (sqlite3.OperationalError, ValueError) as exc:
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "errors": [str(exc)]}, indent=2, sort_keys=True))
+        else:
+            print(f"[!] {exc}", file=sys.stderr)
+        return 1
+    if projection is None:
+        message = f"unknown batch {args.batch_id!r}"
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "errors": [message]}, indent=2, sort_keys=True))
+        else:
+            print(f"[!] {message}", file=sys.stderr)
+        return 1
+    if getattr(args, "json", False):
+        print(json.dumps({"ok": True, **projection}, indent=2, sort_keys=True))
+        return 0
+    batch = projection["batch"]
+    print(
+        f"batch {batch['batch_id']}: {batch['status']}  "
+        f"base {str(batch['base_sha'])[:12]}  {batch['target_branch']}"
+    )
+    if batch.get("combined_sha"):
+        print(
+            f"combined {batch['combined_sha']}  branch merge/{batch['batch_id']}"
+        )
+    print(f"project {batch['project_id']}  plan {batch.get('plan_id') or '(none)'}")
+    for member in projection["members"]:
+        detail = f"  ({member['drop_reason']})" if member.get("drop_reason") else ""
+        print(
+            f"  {member['position']}. {member['lane_id']:<12} {member['run_id']}  "
+            f"{member['status']}{detail}"
+        )
+    review = projection.get("review")
+    if review:
+        print(
+            f"review {review['review_id']} {review['verdict']} (derived from "
+            f"{len(review['member_review_ids'])} member reviews)"
+        )
+    receipt = projection.get("gate_receipt")
+    if receipt:
+        print(f"gate receipt {receipt.get('receipt_digest')} for {receipt.get('candidate_sha')}")
+    print(f"events: {len(projection['events'])}")
+    return 0
+
+
+def handle_batch_accept(args: argparse.Namespace) -> int:
+    """Handle ``orch batch accept``: one stack gate, one CAS, all members."""
+    from saberops.merge_queue import MergeQueueError, accept_batch
+
+    db = Database(args.db)
+    try:
+        result = accept_batch(
+            db,
+            str(args.batch_id),
+            gate_timeout=args.gate_timeout,
+        )
+    except (MergeQueueError, sqlite3.OperationalError) as exc:
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "errors": [str(exc)]}, indent=2, sort_keys=True))
+        else:
+            print(f"[!] {exc}", file=sys.stderr)
+        return 1
+    if getattr(args, "json", False):
+        print(json.dumps(_batch_accept_payload(result), indent=2, sort_keys=True))
+        return 0 if result.accepted else 1
+    if not result.accepted:
+        print(f"[!] batch {result.batch.batch_id} was not accepted: {result.error}", file=sys.stderr)
+        for member in result.members:
+            print(f"  {member.lane_id:<12} {member.run_id}  {member.status.value}")
+        return 1
+    print(f"batch {result.batch.batch_id}: LANDED")
+    print(f"target branch : {result.final_branch}")
+    print(f"target HEAD   : {result.final_sha}")
+    print(f"gate receipt  : {result.receipt_digest}")
+    for member in result.members:
+        print(f"  {member.lane_id:<12} {member.run_id}  {member.candidate_sha[:12]}  LANDED")
+    print("one compare-and-swap moved the target once; every member is accepted")
+    return 0
+
+
+def handle_batch_reject(args: argparse.Namespace) -> int:
+    """Handle ``orch batch reject``: abandon the batch, keep every candidate."""
+    from dataclasses import asdict
+
+    from saberops.merge_queue import MergeQueueError, reject_batch
+
+    db = Database(args.db)
+    try:
+        batch = reject_batch(db, str(args.batch_id), note=args.note)
+    except (MergeQueueError, sqlite3.OperationalError) as exc:
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "errors": [str(exc)]}, indent=2, sort_keys=True))
+        else:
+            print(f"[!] {exc}", file=sys.stderr)
+        return 1
+    if getattr(args, "json", False):
+        print(json.dumps({"ok": True, "batch": asdict(batch)}, indent=2, sort_keys=True))
+        return 0
+    print(
+        f"batch {batch.batch_id}: {batch.status.value}; every member candidate "
+        "is preserved and can be accepted or rejected individually"
+    )
+    return 0
+
+
+def handle_batch_undo(args: argparse.Namespace) -> int:
+    """Handle ``orch batch undo``: restore the base; whole batch only."""
+    from saberops.merge_queue import MergeQueueError, undo_batch
+
+    db = Database(args.db)
+    try:
+        result = undo_batch(db, str(args.batch_id))
+    except (MergeQueueError, sqlite3.OperationalError) as exc:
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "errors": [str(exc)]}, indent=2, sort_keys=True))
+        else:
+            print(f"[!] {exc}", file=sys.stderr)
+        return 1
+    if getattr(args, "json", False):
+        print(json.dumps(_batch_undo_payload(result), indent=2, sort_keys=True))
+        return 0 if result.undone else 1
+    if not result.undone:
+        print(f"[!] Undo refused: {result.reason}", file=sys.stderr)
+        return 1
+    print("BATCH UNDONE")
+    print(f"Target branch : {result.final_branch}")
+    print(f"Restored SHA  : {result.restored_sha}")
+    print(f"Kept branch   : {result.kept_branch}")
+    print(f"Detail        : {result.reason}")
+    return 0
 
 
 def _latest_handoff(db: Database, run_id: str, capsule: bool = True) -> tuple[str, Handoff | None]:
@@ -9813,6 +10090,16 @@ def _dispatch(args: argparse.Namespace) -> int:
             return handle_batch_review(args)
         elif args.batch_command == "configure":
             return handle_batch_configure(args)
+        elif args.batch_command == "list":
+            return handle_batch_list(args)
+        elif args.batch_command == "show":
+            return handle_batch_show(args)
+        elif args.batch_command == "accept":
+            return handle_batch_accept(args)
+        elif args.batch_command == "reject":
+            return handle_batch_reject(args)
+        elif args.batch_command == "undo":
+            return handle_batch_undo(args)
     elif args.command == "handoff":
         return handle_handoff(args)
     elif args.command == "wait":
