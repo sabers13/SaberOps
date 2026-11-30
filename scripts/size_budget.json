@@ -1,5 +1,5 @@
 {
-  "logic_lines": 194856,
+  "logic_lines": 194933,
   "suppression_comments": 400,
-  "reason": "H78: a no-change rejection resumes from scratch as a new run"
+  "reason": "H77: a vendor child never inherits the MCP client's stdin"
 }
