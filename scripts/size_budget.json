@@ -1,5 +1,5 @@
 {
-  "logic_lines": 194791,
+  "logic_lines": 194814,
   "suppression_comments": 400,
-  "reason": "H75/ADR-0128 optional job-level owns for chat jobs, frozen on the job and reused by scope notices and review"
+  "reason": "H80: batch gate fakes stamp receipts from the receipt clock; pinned-clock regression"
 }

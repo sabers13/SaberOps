@@ -5,7 +5,7 @@ import os
 import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 import pytest
 from lifecycle_rig import RigEnvironment, build_lifecycle_rig, create_toy_repo
@@ -1799,6 +1799,31 @@ def test_batch_cli_default_reviews_each_lane_on_its_own_run(
 _BATCH_CREATED = "2026-11-29T12:00:00+00:00"
 
 
+def _gate_now() -> str:
+    """Stamp a fake gate receipt from the clock acceptance compares it against.
+
+    A receipt expires after ``RECEIPT_MAX_AGE`` (ADR-0010) measured on that
+    clock; a fixed stamp made these tests fail once the wall clock passed it.
+    """
+    from saberops import gate_receipt
+
+    clock: type[datetime] = vars(gate_receipt)["datetime"]  # pinned or real
+    return clock.now(UTC).isoformat()
+
+
+def _pin_receipt_clock(monkeypatch: pytest.MonkeyPatch, pinned: datetime) -> None:
+    """Freeze the receipt-freshness clock at ``pinned``."""
+    from saberops import gate_receipt
+
+    class _Frozen(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> Self:
+            _ = tz
+            return cls.fromisoformat(pinned.isoformat())
+
+    monkeypatch.setattr(gate_receipt, "datetime", _Frozen)
+
+
 def _batch_review(
     db: Any, run_id: str, candidate: str, name: str
 ) -> str:
@@ -1989,8 +2014,8 @@ def _fake_stack_gate(
             post_gate_worktree_clean=clean,
             gate_command=request.gate_command,
             exit_code=0 if passed else 1,
-            start_timestamp=_BATCH_CREATED,
-            end_timestamp=_BATCH_CREATED,
+            start_timestamp=_gate_now(),
+            end_timestamp=_gate_now(),
             duration_seconds=0.0,
             log_path="",
             log_digest="",
@@ -2027,8 +2052,18 @@ def _count_cas(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str, str]]:
     return calls
 
 
+@pytest.mark.parametrize(
+    "pinned_now",
+    [
+        None,
+        # H80: the first wall-clock time this failed, 24h after _BATCH_CREATED.
+        datetime(2026, 11, 30, 12, 22, tzinfo=UTC),
+        datetime(2036, 1, 1, tzinfo=UTC),
+    ],
+    ids=["wall-clock", "past-batch-created-plus-24h", "far-future"],
+)
 def test_batch_accept_gates_once_and_lands_with_one_cas(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_now: datetime | None
 ) -> None:
     """Closest: ``test_batch_stacks_disjoint_lanes_and_drops_a_conflict``.
 
@@ -2048,6 +2083,8 @@ def test_batch_accept_gates_once_and_lands_with_one_cas(
     )
     from saberops.review_binding import bound_review
 
+    if pinned_now is not None:
+        _pin_receipt_clock(monkeypatch, pinned_now)
     repo, base, db, batch, members = _batch_fixture(tmp_path)
     gate_calls = _fake_stack_gate(monkeypatch, passed=True)
     cas_calls = _count_cas(monkeypatch)
@@ -2456,8 +2493,8 @@ def _fake_attributed_gate(
             post_gate_worktree_clean=clean,
             gate_command=request.gate_command,
             exit_code=0 if passed else 1,
-            start_timestamp=_BATCH_CREATED,
-            end_timestamp=_BATCH_CREATED,
+            start_timestamp=_gate_now(),
+            end_timestamp=_gate_now(),
             duration_seconds=0.0,
             log_path=str(log),
             log_digest="",
