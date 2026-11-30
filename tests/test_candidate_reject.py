@@ -1209,7 +1209,9 @@ def test_chat_job_out_of_scope_note_is_surfaced_not_dropped(
     Closest existing test: ``test_out_of_scope_note_is_surfaced_not_dropped``.
     It cannot cover this because its job reaches ``owns`` through a plan lane;
     a chat-submitted job has no lane, so this test declares ``owns`` on
-    ``submit_job`` itself and proves the declaration is frozen and used.
+    ``submit_job`` itself and proves the declaration is frozen and used.  The
+    note is the owner's exact Antigravity re-check wording: a bare root-level
+    filename ending the sentence, so its trailing period must not hide it.
     """
     (rig.repo / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
     _rig_git(rig.repo, "add", "calc.py")
@@ -1243,7 +1245,7 @@ def test_chat_job_out_of_scope_note_is_surfaced_not_dropped(
 
     prompt_log = rig.root / "n20-chat-out-of-scope-prompts.jsonl"
     rig.set_worker_mode("commit", target_file="calc.py", prompt_log=prompt_log)
-    note = "Also cover add() with a test in `tests/test_calc.py`."
+    note = "Also add a test for power in test_calc.py."
     payload = registry.call("reject_candidate", {"job_id": job_id, "note": note})
     successor = payload["run_id"]
 
@@ -1252,18 +1254,18 @@ def test_chat_job_out_of_scope_note_is_surfaced_not_dropped(
     notices = job_status_view(db, current)["scope_notices"]
     assert len(notices) == 1
     assert notices[0]["note_id"] == steering_notes(db, job_id)[0].note_id
-    assert notices[0]["paths"] == ["tests/test_calc.py"]
+    assert notices[0]["paths"] == ["test_calc.py"]
     assert notices[0]["declared_scope"] == ["calc.py"]
     assert "did not widen the scope" in notices[0]["detail"]
     # The next owner action carries the same notice; it never widens the scope.
     assert [n["paths"] for n in owner_action_view(db, current)["scope_notices"]] == [
-        ["tests/test_calc.py"]
+        ["test_calc.py"]
     ]
     assert lane_touches_for_run(db, successor) == ("calc.py",)
 
     assert main(["job", "get", job_id]) == 0
     out = capsys.readouterr().out
-    assert "Notice" in out and "tests/test_calc.py" in out
+    assert "Notice" in out and "test_calc.py" in out
 
     run = rig.wait_for_run(successor, timeout=90.0)
     assert run.status.value == "COMPLETED", run.result_summary

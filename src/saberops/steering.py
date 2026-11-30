@@ -46,9 +46,11 @@ NOTE_SCOPE_CONFLICT_EVENT = "note_scope_conflict"
 #: with a short alphabetic suffix (``tests/test_calc.py``), or a directory
 #: prefix alone (``tests/``).  URLs and absolute paths are filtered out before
 #: this point; a suffix allowlist keeps prose such as ``e.g.`` from matching.
+#: A period that ends the sentence (``in test_calc.py.``) may follow a path; a
+#: period that continues the name (``calc.py.bak``) may not.
 _NOTE_PATH_RE = re.compile(
-    r"(?<![\w./-])((?:[\w.-]+/)*[\w.-]+\.[A-Za-z][A-Za-z0-9]{0,9})(?![\w./-])"
-    r"|(?<![\w./-])((?:[\w.-]+/)+)(?![\w.-])"
+    r"(?<![\w./-])((?:[\w.-]+/)*[\w.-]+\.[A-Za-z][A-Za-z0-9]{0,9})(?![\w/-]|\.[\w/-])"
+    r"|(?<![\w./-])((?:[\w.-]+/)+)(?![\w-]|\.[\w-])"
 )
 
 #: File suffixes an owner note may name as a repository path.  The allowlist is
