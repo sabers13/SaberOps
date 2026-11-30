@@ -13,6 +13,7 @@ Contracts:
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
@@ -195,6 +196,29 @@ class Difficulty(StrEnum):
 
 
 DIFFICULTIES: tuple[str, ...] = tuple(d.value for d in Difficulty)
+
+
+def normalize_owns(entries: Sequence[str]) -> tuple[str, ...]:
+    """Return a job's declared edit scope in the plan lane's ``owns`` form.
+
+    A chat-submitted job may state the same edit limit a plan lane declares:
+    repository-relative paths normalized by the one write-scope normalizer,
+    de-duplicated, blanks ignored.  An unsafe path is a validation error, not
+    an empty scope, so a declaration can never fail open.
+    """
+    from saberops.gate_scope import GateScopeError, normalize_path
+
+    cleaned: list[str] = []
+    for entry in entries:
+        if not isinstance(entry, str):
+            raise ValueError(f"owns entries must be text: {entry!r}")
+        try:
+            normalized = normalize_path(entry)
+        except GateScopeError as exc:
+            raise ValueError(f"owns: {exc}") from exc
+        if normalized not in cleaned:
+            cleaned.append(normalized)
+    return tuple(cleaned)
 
 
 def coerce_difficulty(value: Difficulty | str | None) -> Difficulty:
@@ -547,6 +571,10 @@ class Job:
     deadline: str | None = None
     not_before: str | None = None
     depends_on: tuple[str, ...] = ()
+    #: The job's declared edit scope, in the same form as a plan lane's
+    #: ``owns``.  It is write-scope evidence, never a lock: an empty tuple
+    #: means the job declared no limit and behaves as before.
+    owns: tuple[str, ...] = ()
     state: JobState = JobState.QUEUED
     waiting_reason: WaitingReason | None = None
     failure_reason: str | None = None
@@ -602,6 +630,7 @@ class Job:
         if state == JobState.RUNNING and not self.current_run_id:
             raise ValueError("RUNNING jobs must carry a current_run_id")
         object.__setattr__(self, "run_ids", tuple(self.run_ids))
+        object.__setattr__(self, "owns", normalize_owns(self.owns))
         if self.preemptions < 0:
             raise ValueError("preemptions must be >= 0")
         depends_on: list[str] = []
@@ -636,6 +665,7 @@ class Job:
             "deadline": self.deadline,
             "not_before": self.not_before,
             "depends_on": list(self.depends_on),
+            "owns": list(self.owns),
             "state": self.state.value,
             "waiting_reason": self.waiting_reason.value if self.waiting_reason else None,
             "failure_reason": self.failure_reason,
@@ -670,6 +700,7 @@ class Job:
             deadline=data.get("deadline"),
             not_before=data.get("not_before"),
             depends_on=tuple(data.get("depends_on", ())),
+            owns=tuple(data.get("owns", ())),
             state=JobState(str(data["state"])),
             waiting_reason=WaitingReason(str(waiting_raw)) if waiting_raw else None,
             failure_reason=data.get("failure_reason"),
@@ -689,6 +720,7 @@ class Job:
 __all__ = [
     "LEGACY_ROLE_ALIASES",
     "coerce_job_kind",
+    "normalize_owns",
     "read_only_requirements",
     "scout_requirements",
     "coerce_job_role",

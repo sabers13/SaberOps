@@ -3337,32 +3337,68 @@ def test_dependency_list_is_part_of_the_request_identity(rig: RigEnvironment) ->
 
 
 @pytest.mark.packaged_routing_default
+def test_declared_scope_is_part_of_the_request_identity(rig: RigEnvironment) -> None:
+    """ADR-0128: a replay with a different declared owns is a new request.
+
+    Closest existing test: ``test_dependency_list_is_part_of_the_request_identity``;
+    it proves the same seam for dependencies but predates a job-level scope, so
+    this test uses the same key with an added declaration.
+    """
+    db = rig.db()
+    first = submit_job(
+        db, repo=rig.repo, goal="scoped", idempotency_key="h75-identity"
+    ).job
+    replay = submit_job(
+        db, repo=rig.repo, goal="scoped", idempotency_key="h75-identity"
+    )
+    assert replay.created is False and replay.job.job_id == first.job_id
+
+    with pytest.raises(IdempotencyConflictError):
+        submit_job(
+            db,
+            repo=rig.repo,
+            goal="scoped",
+            idempotency_key="h75-identity",
+            owns=("calc.py",),
+        )
+
+
+@pytest.mark.packaged_routing_default
 def test_store_from_before_f8_gains_the_column_in_place(rig: RigEnvironment) -> None:
-    """A live store created without ``depends_on_json`` keeps working and upgrades."""
+    """A live store created before F8/ADR-0128 keeps working and upgrades."""
     db = rig.db()
     job = submit_job(db, repo=rig.repo, goal="legacy row").job
     with sqlite3.connect(str(db.db_path)) as conn:
         conn.execute("ALTER TABLE jobs DROP COLUMN depends_on_json")
+        conn.execute("ALTER TABLE jobs DROP COLUMN owns_json")
 
-    # Reads through a read-only connection tolerate the missing column.
+    # Reads through a read-only connection tolerate the missing columns.
     read_only = Database(db.db_path, read_only=True)
     legacy = get_job(read_only, job.job_id)
     assert legacy is not None
     assert legacy.depends_on == ()
+    assert legacy.owns == ()
 
-    # The next writable open adds the column with the fresh-store default.
+    # The next writable open adds the columns with the fresh-store defaults.
     store.ensure_tables(db)
     with sqlite3.connect(str(db.db_path)) as conn:
         columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(jobs)")}
     assert "depends_on_json" in columns
+    assert "owns_json" in columns
     upgraded = get_job(db, job.job_id)
     assert upgraded is not None and upgraded.depends_on == ()
-    # And a new dependency now persists.
+    assert upgraded.owns == ()
+    # And a new dependency and scope declaration now persist.
     dependant = submit_job(
-        db, repo=rig.repo, goal="after upgrade", depends_on=(job.job_id,)
+        db,
+        repo=rig.repo,
+        goal="after upgrade",
+        depends_on=(job.job_id,),
+        owns=("calc.py",),
     ).job
     stored = get_job(db, dependant.job_id)
     assert stored is not None and stored.depends_on == (job.job_id,)
+    assert stored.owns == ("calc.py",)
 
 
 @pytest.mark.packaged_routing_default

@@ -907,10 +907,13 @@ def lane_touches_for_run(db: Any, run_id: str) -> tuple[str, ...]:
 
 
 def lane_touches_for_job(db: Any, job_id: str) -> tuple[str, ...]:
-    """The declared ``owns`` of the plan lane linked to ``job_id``, if any.
+    """The declared edit scope of ``job_id``, if any.
 
     The job-level form of :func:`lane_touches_for_run`: a queued lane job has
-    no run yet, but its declaration is already part of the plan record.
+    no run yet, but its declaration is already part of the plan record.  A
+    job that is not linked to a plan lane may carry its own frozen ``owns``
+    declaration (a chat-submitted job); it is the same evidence, in the same
+    form, and never a lock.
     """
     ensure_plan_tables(db)
     with _owner_conn(db) as conn:
@@ -919,7 +922,8 @@ def lane_touches_for_job(db: Any, job_id: str) -> tuple[str, ...]:
             (job_id,),
         ).fetchone()
     if row is None:
-        return ()
+        job = store.get_job(db, job_id)
+        return tuple(job.owns) if job is not None else ()
     plan = get_plan(db, str(row["plan_id"]))
     if plan is None:
         return ()

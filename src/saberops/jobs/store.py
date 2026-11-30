@@ -93,6 +93,7 @@ def ensure_tables(db: Any) -> None:
                 deadline TEXT,
                 not_before TEXT,
                 depends_on_json TEXT NOT NULL DEFAULT '[]',
+                owns_json TEXT NOT NULL DEFAULT '[]',
                 state TEXT NOT NULL,
                 waiting_reason TEXT,
                 failure_reason TEXT,
@@ -111,6 +112,7 @@ def ensure_tables(db: Any) -> None:
             """
         )
         _ensure_depends_on_column(conn)
+        _ensure_owns_column(conn)
         _ensure_kind_column(conn)
         conn.execute(
             """
@@ -202,6 +204,20 @@ def _ensure_depends_on_column(conn: sqlite3.Connection) -> None:
         )
 
 
+def _ensure_owns_column(conn: sqlite3.Connection) -> None:
+    """Add ``owns_json`` to an older ``jobs`` table.
+
+    A job submitted before a chat job could declare an edit scope has no
+    declaration, which is exactly the column default.  The column records
+    evidence only; it never widens or narrows a worker's actual scope.
+    """
+    columns = {str(row["name"]) for row in conn.execute("PRAGMA table_info(jobs)")}
+    if "owns_json" not in columns:
+        conn.execute(
+            "ALTER TABLE jobs ADD COLUMN owns_json TEXT NOT NULL DEFAULT '[]'"
+        )
+
+
 def _ensure_kind_column(conn: sqlite3.Connection) -> None:
     """Add ``kind`` to an older ``jobs`` table.
 
@@ -232,6 +248,7 @@ def _job_to_columns(job: Job) -> dict[str, Any]:
         "deadline": job.deadline,
         "not_before": job.not_before,
         "depends_on_json": json.dumps(list(job.depends_on), separators=(",", ":")),
+        "owns_json": json.dumps(list(job.owns), separators=(",", ":")),
         "state": job.state.value,
         "waiting_reason": job.waiting_reason.value if job.waiting_reason else None,
         "failure_reason": job.failure_reason,
@@ -259,6 +276,8 @@ def _row_to_job(row: sqlite3.Row) -> Job:
     # table has no ``depends_on_json``; those jobs carry no dependencies.
     depends_raw = row["depends_on_json"] if "depends_on_json" in row.keys() else None
     depends_on = tuple(json.loads(str(depends_raw))) if depends_raw else ()
+    owns_raw = row["owns_json"] if "owns_json" in row.keys() else None
+    owns = tuple(json.loads(str(owns_raw))) if owns_raw else ()
     kind_raw = row["kind"] if "kind" in row.keys() else None
     return Job(
         job_id=str(row["job_id"]),
@@ -277,6 +296,7 @@ def _row_to_job(row: sqlite3.Row) -> Job:
         deadline=str(row["deadline"]) if row["deadline"] is not None else None,
         not_before=str(row["not_before"]) if row["not_before"] is not None else None,
         depends_on=depends_on,
+        owns=owns,
         state=JobState(str(row["state"])),
         waiting_reason=WaitingReason(str(waiting_raw)) if waiting_raw else None,
         failure_reason=str(row["failure_reason"])

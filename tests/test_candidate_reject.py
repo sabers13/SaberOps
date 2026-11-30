@@ -1198,3 +1198,105 @@ def test_in_scope_note_behaves_as_before(rig: RigEnvironment) -> None:
     assert delivered[0].delivered is True and delivered[0].delivered_run_id == successor
     assert lane_touches_for_run(db, successor) == ("calc.py",)
     assert project_candidate_state(db, source.id).state is CandidateState.REJECTED
+
+
+@pytest.mark.packaged_routing_default
+def test_chat_job_out_of_scope_note_is_surfaced_not_dropped(
+    rig: RigEnvironment, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """N20 (ADR-0128): a chat job's own declared owns gets the same notice.
+
+    Closest existing test: ``test_out_of_scope_note_is_surfaced_not_dropped``.
+    It cannot cover this because its job reaches ``owns`` through a plan lane;
+    a chat-submitted job has no lane, so this test declares ``owns`` on
+    ``submit_job`` itself and proves the declaration is frozen and used.
+    """
+    (rig.repo / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    _rig_git(rig.repo, "add", "calc.py")
+    _rig_git(rig.repo, "commit", "-m", "add calc")
+
+    db = rig.db()
+    registry = _registry(rig)
+    submitted = registry.call(
+        "submit_job",
+        {
+            "repo": str(rig.repo),
+            "goal": "Editing only calc.py, add a feature line",
+            "acceptance": ["pytest tests/test_calc.py passes"],
+            "owns": ["calc.py", "./calc.py"],
+        },
+    )
+    job_id = submitted["job_id"]
+    assert submitted["job"]["owns"] == ["calc.py"]
+
+    readiness = ReadinessService.for_owner_state(owner_state_dir())
+    tick = run_scheduler_loop(db, once=True, readiness_service=readiness)
+    assert tick is not None and tick.dispatched == 1
+    job = get_job(db, job_id)
+    assert job is not None and job.current_run_id is not None
+    assert job.owns == ("calc.py",)
+    run = rig.wait_for_run(job.current_run_id, timeout=90.0)
+    assert run.status.value == "COMPLETED", run.result_summary
+    run_scheduler_loop(db, once=True, readiness_service=readiness)
+    job = get_job(db, job_id)
+    assert job is not None and job.state is JobState.SUCCEEDED
+
+    prompt_log = rig.root / "n20-chat-out-of-scope-prompts.jsonl"
+    rig.set_worker_mode("commit", target_file="calc.py", prompt_log=prompt_log)
+    note = "Also cover add() with a test in `tests/test_calc.py`."
+    payload = registry.call("reject_candidate", {"job_id": job_id, "note": note})
+    successor = payload["run_id"]
+
+    current = get_job(db, job_id)
+    assert current is not None and current.current_run_id == successor
+    notices = job_status_view(db, current)["scope_notices"]
+    assert len(notices) == 1
+    assert notices[0]["note_id"] == steering_notes(db, job_id)[0].note_id
+    assert notices[0]["paths"] == ["tests/test_calc.py"]
+    assert notices[0]["declared_scope"] == ["calc.py"]
+    assert "did not widen the scope" in notices[0]["detail"]
+    # The next owner action carries the same notice; it never widens the scope.
+    assert [n["paths"] for n in owner_action_view(db, current)["scope_notices"]] == [
+        ["tests/test_calc.py"]
+    ]
+    assert lane_touches_for_run(db, successor) == ("calc.py",)
+
+    assert main(["job", "get", job_id]) == 0
+    out = capsys.readouterr().out
+    assert "Notice" in out and "tests/test_calc.py" in out
+
+    run = rig.wait_for_run(successor, timeout=90.0)
+    assert run.status.value == "COMPLETED", run.result_summary
+    delivered = steering_notes(db, job_id)[0]
+    assert delivered.body == note and delivered.delivered is True
+    assert delivered.delivered_run_id == successor
+
+
+@pytest.mark.packaged_routing_default
+def test_chat_job_without_owns_note_behaves_as_before(rig: RigEnvironment) -> None:
+    """N20 (ADR-0128): a chat job with no owns raises no notice, as before.
+
+    Closest existing test: ``test_mcp_reject_delivers_the_note_and_the_job_finishes``.
+    It proves delivery but not the absence of a scope notice; this test uses the
+    same chat-job flow with a note naming another file and asserts no notice.
+    """
+    db, job, source = _succeed_job(rig, "Add the chat no-owns feature line")
+    assert job.owns == ()
+    rig.set_worker_mode("commit")
+
+    note = "Also cover add() with a test in `tests/test_calc.py`."
+    payload = _registry(rig).call("reject_candidate", {"job_id": job.job_id, "note": note})
+
+    successor = payload["run_id"]
+    run = rig.wait_for_run(successor, timeout=90.0)
+    assert run.status.value == "COMPLETED", run.result_summary
+
+    current = get_job(db, job.job_id)
+    assert current is not None
+    assert job_status_view(db, current)["scope_notices"] == []
+    assert owner_action_view(db, current)["scope_notices"] == []
+    assert lane_touches_for_run(db, successor) == ()
+    delivered = steering_notes(db, job.job_id)
+    assert [item.body for item in delivered] == [note]
+    assert delivered[0].delivered is True and delivered[0].delivered_run_id == successor
+    assert project_candidate_state(db, source.id).state is CandidateState.REJECTED

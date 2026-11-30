@@ -726,6 +726,7 @@ def test_every_tool_a_skill_names_exists() -> None:
         "idempotency_key",
         "not_before",
         "owner_action",
+        "owns",
         "ready",
         "rejected_alternative",
         "repo",

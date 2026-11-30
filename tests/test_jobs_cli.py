@@ -162,6 +162,35 @@ def test_job_get_reports_review_focus_at_the_top_level(
     assert listed["review_focus"] == "check the retry loop"
 
 
+def test_cli_submit_freezes_a_declared_edit_scope(
+    isolated: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """ADR-0128: ``orch job submit --owns`` is the same declaration as a lane's.
+
+    Closest existing test: ``test_submit_get_list_json_shapes``; it covers the
+    submit payload but has no scope declaration to freeze, so this test adds
+    ``--owns`` to the same flow and reads the declaration back.
+    """
+    repo = _git_repo(isolated / "repo")
+    code, payload, _ = _submit(
+        isolated, capsys, repo, "--owns", "calc.py", "--owns", "./calc.py"
+    )
+    assert code == 0
+    assert payload["job"]["owns"] == ["calc.py"]
+
+    code, out, _ = _cli(
+        "job",
+        "get",
+        payload["job"]["job_id"],
+        "--db",
+        _db_path(isolated),
+        "--json",
+        capsys=capsys,
+    )
+    assert code == 0
+    assert json.loads(out)["owns"] == ["calc.py"]
+
+
 def test_submit_human_and_list_human(
     isolated: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

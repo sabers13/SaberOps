@@ -273,8 +273,12 @@ stays attended.
      "retries 3 times with backoff", "no change to the public API"),
    - `idempotency_key`: a stable key, so a retry never submits twice.
    Optional `base_ref`, `priority`, `kind`, `deadline`, `not_before`,
-   `depends_on`, `caller_id` and `review_focus` select the base, scheduling,
-   job kind, dependency, caller and reviewer attention. `review_focus` adds
+   `depends_on`, `caller_id`, `owns` and `review_focus` select the base, scheduling,
+   job kind, dependency, caller, declared edit scope and reviewer attention.
+   Pass `owns` (repository-relative paths, the same form a plan lane uses) when
+   the owner states an edit limit: it is evidence for review and for noticing a
+   steering note that asks for other files, and it never widens or narrows the
+   worker's write scope. `review_focus` adds
    what the independent reviewer should look at (for example new
    suppressions or broad handlers); it can never turn review off.
    `requirements` field `consequential` (send `true`) records that the candidate is

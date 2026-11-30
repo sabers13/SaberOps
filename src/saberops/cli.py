@@ -2611,6 +2611,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Start only after this job is accepted; repeat for multiple.",
     )
     job_submit.add_argument("--idempotency-key", type=str, default=None)
+    job_submit.add_argument(
+        "--owns",
+        dest="owns",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help=(
+            "Declared edit scope: a repository-relative path the owner allows; "
+            "repeat for multiple. Evidence only, like a plan lane's owns."
+        ),
+    )
     job_submit.add_argument("--db", type=str, default=None, help="Path to SQLite database.")
     job_submit.add_argument("--json", action="store_true", help="JSON output")
     job_get = job_sub.add_parser("get", help="Show one job.")
@@ -8445,6 +8456,7 @@ def handle_job_submit(args: argparse.Namespace) -> int:
             depends_on=tuple(args.depends_on or ()),
             idempotency_key=args.idempotency_key,
             routing=None,
+            owns=tuple(args.owns or ()),
         )
     except _DirtyRepository as exc:
         # The tree cannot start a run: explain the entries and the fix now

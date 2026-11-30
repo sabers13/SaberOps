@@ -38,6 +38,7 @@ from saberops.jobs.models import (
     SteeringNote,
     WaitingReason,
     coerce_job_kind,
+    normalize_owns,
     scout_requirements,
 )
 from saberops.jobs.store import (
@@ -255,6 +256,7 @@ def _request_digest(
     deadline: str | None,
     not_before: str | None,
     depends_on: tuple[str, ...] = (),
+    owns: tuple[str, ...] = (),
 ) -> str:
     requirement_payload = requirements.to_dict()
     # A default difficulty must not change the identity of a request stored
@@ -263,7 +265,7 @@ def _request_digest(
     # without difficulty).
     if requirement_payload.get("difficulty") == Difficulty.ROUTINE.value:
         requirement_payload.pop("difficulty", None)
-    canonical = {
+    canonical: dict[str, Any] = {
         "acceptance": acceptance,
         "base_ref": base_ref,
         "caller_id": caller_id,
@@ -278,6 +280,10 @@ def _request_digest(
         "repo": repo,
         "requirements": requirement_payload,
     }
+    # A declaration is part of the request identity, but an empty one is not:
+    # a digest written before chat jobs could declare owns must keep matching.
+    if owns:
+        canonical["owns"] = list(owns)
     raw = json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(raw).hexdigest()
 
@@ -333,6 +339,7 @@ def submit_job(
     routing: RoutingSnapshot | None = None,
     now: datetime | None = None,
     mcp_session_id: str | None = None,
+    owns: Sequence[str] | None = None,
 ) -> SubmitResult:
     """Submit one job; infeasible requirements store FAILED, never park forever."""
     if not caller_id or not caller_id.strip():
@@ -364,6 +371,10 @@ def submit_job(
     deadline_iso = _parse_aware_instant(deadline, field="deadline")
     not_before_iso = _parse_aware_instant(not_before, field="not_before")
     depends = normalize_depends_on(depends_on)
+    # A chat job may state the same edit limit a plan lane declares.  The
+    # declaration is frozen on the job and is evidence only: it never widens
+    # or narrows what a worker may write, and an ordinary job keeps ().
+    declared_owns = normalize_owns(tuple(owns or ()))
     snapshot = routing if routing is not None else load_effective_routing()
     # Dependencies are part of the request identity: the same idempotency key
     # with a different dependency list is a different request, not a replay.
@@ -379,6 +390,7 @@ def submit_job(
         deadline=deadline_iso,
         not_before=not_before_iso,
         depends_on=depends,
+        owns=declared_owns,
     )
     new_id = new_job_id(now=now)
     validate_job_dependencies(db, job_id=new_id, depends_on=depends)
@@ -411,6 +423,7 @@ def submit_job(
             deadline=deadline_iso,
             not_before=not_before_iso,
             depends_on=depends,
+            owns=declared_owns,
             state=JobState.QUEUED,
             waiting_reason=WaitingReason.NEW,
             created_at=stamp,
@@ -433,6 +446,7 @@ def submit_job(
             deadline=deadline_iso,
             not_before=not_before_iso,
             depends_on=depends,
+            owns=declared_owns,
             state=JobState.FAILED,
             waiting_reason=None,
             failure_reason=NO_ROUTE_FOR_REQUIREMENTS,

@@ -527,6 +527,12 @@ def _submit_job(context: ServerContext, arguments: Mapping[str, Any]) -> dict[st
         if not isinstance(raw_focus, str):
             raise InvalidParamsError("review_focus must be text")
         requirements = replace(requirements, review_focus=raw_focus.strip() or None)
+    raw_owns = arguments.get("owns")
+    if raw_owns is not None and (
+        not isinstance(raw_owns, list)
+        or not all(isinstance(item, str) for item in raw_owns)
+    ):
+        raise InvalidParamsError("owns must be an array of repository-relative paths")
     db = context.database(read_only=False)
     try:
         result = submit_job(
@@ -548,6 +554,7 @@ def _submit_job(context: ServerContext, arguments: Mapping[str, Any]) -> dict[st
             idempotency_key=arguments.get("idempotency_key"),
             caller_id=str(arguments.get("caller_id") or "orchestrator"),
             mcp_session_id=context.submit_session_id(),
+            owns=raw_owns,
         )
     except IdempotencyConflictError as exc:
         raise ToolError(f"idempotency conflict: {exc}") from exc
@@ -2710,7 +2717,9 @@ def build_default_registry(context: ServerContext) -> ToolRegistry:
         "fields). Write the goal as one plain sentence and acceptance as checks a "
         "reviewer can verify, including at least one check tied to the requested "
         "behaviour that the worker does not write. Add review_focus for what the "
-        "reviewer should watch. One job per independent task.",
+        "reviewer should watch. When the owner states an edit limit, pass owns with "
+        "the repository-relative paths they allow; it is evidence, never a lock and "
+        "never a widening. One job per independent task.",
         _schema(
             {
                 "repo": {"type": "string", "minLength": 1},
@@ -2722,6 +2731,19 @@ def build_default_registry(context: ServerContext) -> ToolRegistry:
                 "deadline": {"type": "string"},
                 "not_before": {"type": "string"},
                 "depends_on": {"type": "array", "items": {"type": "string", "minLength": 1}},
+                "owns": {
+                    "type": "array",
+                    "items": {"type": "string", "minLength": 1},
+                    "description": (
+                        "Optional declared edit scope: the repository-relative "
+                        "paths the owner allows for this job, in the same form "
+                        "a plan lane's owns uses. Pass it whenever the owner "
+                        "states an edit limit. It is write-scope evidence for "
+                        "review and out-of-scope note notices; it never widens "
+                        "or narrows what a worker may write, and a note that "
+                        "asks for other paths is still delivered."
+                    ),
+                },
                 "idempotency_key": {"type": "string"},
                 "caller_id": {"type": "string"},
                 "review_focus": {

@@ -269,6 +269,10 @@ attention; it never turns review off.
 ## Before submitting
 
 - One `idempotency_key` per independent task.
+- When the owner states an edit limit ("only `calc.py`"), pass `owns` with
+  those repository-relative paths, exactly as a plan lane declares `owns`. It
+  is evidence for review and for noticing a note that asks for other files; it
+  never widens or narrows the worker's write scope.
 - Mark `requirements.consequential: true` for a data migration, deleting files
   or data, auth and security, an irreversible operation, or effects outside the
   work copy. Away and critical-only park those for the owner.

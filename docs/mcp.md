@@ -61,7 +61,7 @@ first missing step with no stored cursor.
 
 | Tool | Mutating | Key arguments | Calls |
 | --- | --- | --- | --- |
-| `submit_job` | yes | `repo`, `goal`, `acceptance`, `base_ref`, `priority`, `kind`, `deadline`, `not_before`, `depends_on`, `idempotency_key`, `requirements` | `saberops.jobs.service.submit_job` |
+| `submit_job` | yes | `repo`, `goal`, `acceptance`, `base_ref`, `priority`, `kind`, `deadline`, `not_before`, `depends_on`, `owns`, `idempotency_key`, `requirements` | `saberops.jobs.service.submit_job` |
 | `submit_plan` | yes | `repo`, `plan_path`, `base_ref` | `saberops.plan_runner.submit_plan_file` (path-only, repository-confined) |
 | `promote_scout` | yes | `job_id`, `goal`, `acceptance`, `base_ref`, `idempotency_key` | `saberops.jobs.service.promote_scout` |
 | `get_job` | no | `job_id` | `saberops.jobs.service.get_job` |
